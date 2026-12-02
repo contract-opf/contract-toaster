@@ -50,7 +50,9 @@ def _critic_result(reason: str) -> dict:
     return {
         "verdict_summary": "",
         "issues": [],
-        "critic_delta": {"dispositions": [{"issue_id": "I1", "disposition": "KEEP", "reason": reason}]},
+        "critic_delta": {
+            "dispositions": [{"issue_id": "I1", "disposition": "KEEP", "reason": reason}]
+        },
     }
 
 
