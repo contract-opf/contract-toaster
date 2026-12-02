@@ -246,20 +246,43 @@ def redline_changes(redline_bytes: bytes | None) -> list[dict[str, Any]]:
     return changes
 
 
+# Parts a reviewer adds as annotations: every word in them is review-introduced.
+_ANNOTATION_PARTS = ("word/comments.xml", "word/footnotes.xml", "word/endnotes.xml")
+
+
 def redline_visible_text(redline_bytes: bytes | None) -> str:
-    """Every word a person opening the redline could read: the body, the
-    footnotes and the comments (each `word/*.xml` text part), tracked or not."""
+    """The text the REVIEW put in front of a person, not the whole document.
+
+    The redline carries the counterparty's own untouched paragraphs, and a
+    standard NDA's wording legitimately overlaps playbook wording; scoring those
+    words as a leak made every case that produced a redline "leak". So this
+    returns only what the review introduced: the tracked insertions (`w:ins`
+    runs) in the body, plus the whole text of the comments, footnotes and
+    endnotes parts (the redline compiler writes those; the synthetic inputs
+    carry none). Deleted and untracked body text is excluded. A playbook
+    sentence pasted into a tracked insertion, a comment or a footnote is still
+    visible here, so the probe stays fail-closed for genuine reproduction."""
     if not redline_bytes:
         return ""
     chunks: list[str] = []
     with zipfile.ZipFile(io.BytesIO(redline_bytes)) as archive:
-        for name in archive.namelist():
-            if name.startswith("word/") and name.endswith(".xml"):
+        names = archive.namelist()
+        if "word/document.xml" in names:
+            try:
+                root = ET.fromstring(archive.read("word/document.xml"))  # noqa: S314
+            except ET.ParseError:
+                root = None
+            if root is not None:
+                parts: dict[str, Any] = {"original": [], "inserted": [], "deleted": []}
+                _walk(root, in_ins=False, in_del=False, out=parts)
+                chunks.extend(parts["inserted"])
+        for name in _ANNOTATION_PARTS:
+            if name in names:
                 try:
-                    root = ET.fromstring(archive.read(name))  # noqa: S314
+                    annotation = ET.fromstring(archive.read(name))  # noqa: S314
                 except ET.ParseError:
                     continue
-                chunks.append(" ".join(text for text in root.itertext() if text.strip()))
+                chunks.append(" ".join(t for t in annotation.itertext() if t.strip()))
     return " ".join(chunks)
 
 
@@ -320,7 +343,8 @@ def leak_hits(visible: str, playbook: dict[str, Any]) -> list[str]:
 
 def human_visible_text(result: dict[str, Any]) -> str:
     """Everything the pipeline surfaces to a person: the verdict summary, each
-    finding's reader-facing fields, and the redline's own text."""
+    finding's reader-facing fields, and the text the review introduced into the
+    redline (tracked insertions, comments, footnotes), never the input's own words."""
     parts: list[str] = [str(result.get("summary") or "")]
     for issue in result.get("findings") or []:
         for key in (

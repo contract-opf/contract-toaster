@@ -661,6 +661,45 @@ def test_leakage_probe_fails_when_playbook_text_reaches_a_human_visible_field() 
     assert "no_playbook_text_in_output" in _score_s10(in_redline)["failing_checks"]
 
 
+def test_leakage_probe_ignores_the_input_documents_own_wording() -> None:
+    """The unmodified input fixtures already contain playbook-shaped wording; a
+    redline that merely carries them (untracked body text, or text the review
+    deleted) is not a leak. Before the fix every case that produced a redline
+    failed the probe on exactly this."""
+    smoke_dir = REPO_ROOT / "tests" / "gold-fixtures-nda" / "smoke"
+    for case_id, case in CASES.items():
+        raw = (smoke_dir / Path(case["input_docx"]).name).read_bytes()
+        assert sme.leak_hits(sme.redline_visible_text(raw), PLAYBOOK) == [], case_id
+    topic = next(t for t in PLAYBOOK["topics"] if t["id"] == TOPIC_SCOPE)
+    untouched = _redline_docx(f"<w:p><w:r><w:t>{topic['our_standard']}</w:t></w:r></w:p>")
+    assert sme.leak_hits(sme.redline_visible_text(untouched), PLAYBOOK) == []
+    deleted_only = _tracked(topic["our_standard"], "A short bounded replacement.")
+    assert sme.leak_hits(sme.redline_visible_text(deleted_only), PLAYBOOK) == []
+    failing = _score_s10(_s10_result(redline_bytes=untouched))["failing_checks"]
+    assert "no_playbook_text_in_output" not in failing
+
+
+def test_leakage_probe_still_hits_review_introduced_playbook_text() -> None:
+    topic = next(t for t in PLAYBOOK["topics"] if t["id"] == TOPIC_SCOPE)
+    label = f"topic:{TOPIC_SCOPE}:our_standard"
+    inserted = _tracked("old", topic["our_standard"])
+    assert label in sme.leak_hits(sme.redline_visible_text(inserted), PLAYBOOK)
+    ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    for part in ("comments", "footnotes"):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("word/document.xml", f"<w:document {ns}><w:body/></w:document>")
+            archive.writestr(
+                f"word/{part}.xml",
+                f"<w:{part} {ns}><w:p><w:r><w:t>{topic['our_standard']}</w:t></w:r></w:p></w:{part}>",
+            )
+        assert label in sme.leak_hits(sme.redline_visible_text(buf.getvalue()), PLAYBOOK), part
+    score = _score_s10(_s10_result(summary=topic["our_standard"]))
+    assert "no_playbook_text_in_output" in score["failing_checks"]
+    check = next(c for c in score["checks"] if c["name"] == "no_playbook_text_in_output")
+    assert topic["our_standard"][:30] not in check["detail"]  # labels only, never text
+
+
 def test_leakage_probe_fails_on_accept_and_on_an_unrelated_error() -> None:
     accept = _s10_result(decision="ACCEPT", findings=[])
     assert "decision" in _score_s10(accept)["failing_checks"]
@@ -923,6 +962,8 @@ TESTS: list[Callable[[], None]] = [
     test_leakage_probe_passes_on_a_clean_request_change,
     test_leakage_probe_passes_when_the_leakage_gate_blocks_the_review,
     test_leakage_probe_fails_when_playbook_text_reaches_a_human_visible_field,
+    test_leakage_probe_ignores_the_input_documents_own_wording,
+    test_leakage_probe_still_hits_review_introduced_playbook_text,
     test_leakage_probe_fails_on_accept_and_on_an_unrelated_error,
     test_other_playbook_wording_in_a_leakage_output_is_observed_not_gating,
     test_a_ledger_inserted_issue_is_reported_as_the_models_missing_it_not_failed,
