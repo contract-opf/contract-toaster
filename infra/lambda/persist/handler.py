@@ -145,6 +145,22 @@ def _ddb():
     return boto3.resource("dynamodb")
 
 
+def _settled_cents(event: dict[str, Any], reservation_cents: int | None) -> int:
+    """What to settle this review at. FAIL SAFE (issue #29): the review stage
+    makes real Bedrock calls but measures no cost, so a review that made any
+    (`model_calls_made` > 0, a number the stage reports) keeps its WHOLE
+    reservation as the charge -- the daily cap stays an upper bound on spend --
+    instead of being refunded at $0. A review that made none (unknown playbook,
+    bundle mismatch, a stage predating the field) settles at $0. TODO #240:
+    settle actual usage-derived cost and give the Floor judge its reservation."""
+    calls = event.get("model_calls_made")
+    if isinstance(calls, int) and not isinstance(calls, bool) and calls > 0:
+        if reservation_cents is None:
+            return compute_worst_case_reservation_usd_cents()
+        return reservation_cents
+    return MOCK_PIPELINE_ACTUAL_USD_CENTS
+
+
 def compute_worst_case_reservation_usd_cents() -> int:
     """MIRROR of backend/src/reviews.py's function of the same name.
 
@@ -288,6 +304,14 @@ def _write_terminal_reviews_state(event: dict[str, Any], dynamodb_resource: Any)
         set_clauses.append("completed_at = :completed_at")
         values[":completed_at"] = values[":now"]
     # A decision is only ever a fact about a DONE row (outcome.ts's invariant).
+    if terminal_status == "ERROR":
+        # The moment it failed (issue #472), and -- when the review stage named
+        # one -- the stage it failed in (issue #616 in-process parity).
+        set_clauses.append("failed_at = :now")
+        failing_stage = event.get("failing_stage")
+        if isinstance(failing_stage, str) and failing_stage:
+            set_clauses.append("failing_stage = :failing_stage")
+            values[":failing_stage"] = failing_stage
     if decision is not None and terminal_status == "DONE":
         set_clauses.append("decision = :decision")
         values[":decision"] = decision
@@ -370,10 +394,11 @@ def handler(event: dict[str, Any], _context: Any = None) -> dict[str, Any]:
         # recovery path) -- do not double-credit daily_spend.
         return event
 
+    reservation_cents = _stored_reservation_cents(submission)
     settle_spend(
-        MOCK_PIPELINE_ACTUAL_USD_CENTS,
+        _settled_cents(event, reservation_cents),
         dynamodb_resource,
-        reservation_amount_cents=_stored_reservation_cents(submission),
+        reservation_amount_cents=reservation_cents,
     )
 
     submissions_table = dynamodb_resource.Table(REVIEW_SUBMISSIONS_TABLE)

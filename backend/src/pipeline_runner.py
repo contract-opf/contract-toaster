@@ -358,7 +358,8 @@ def _make_cancel_checkpoint(review_id: str, dynamodb_resource: Any) -> Callable[
 
 
 def _mock_decision(review_id: str, playbook_id: str) -> dict[str, Any]:
-    """Canned decision, mirroring infra/lambda/mock_review/handler.py.
+    """Canned decision for the in-process mock pipeline (it mirrored the AWS
+    mock review Lambda, deleted in issue #29, which now runs the real chain).
 
     Registry-driven (issue #289) -- no playbook_id literal appears here:
       - registered, with a `mock_output_key` on its registry entry (e.g.
@@ -1404,6 +1405,10 @@ _ANALYSIS_FIELDS = (
     # excerpt or model text. Present on every OPF review that reached the
     # critic pass; `null` in this fixed-shape document otherwise.
     "critic_dossiers",
+    # Issue #29: the primary/critic model ids the AWS review stage ran
+    # (infra/lambda/review_stage). Ids, never substance. `null` here for the
+    # in-process runner, which records them on the reviews row instead.
+    "model_ids",
 )
 
 

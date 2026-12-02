@@ -309,6 +309,7 @@ account values. Everything else — the whole engine, both deployment targets'
 code, every test and gate — is here.
 
 Note the two deployment targets differ today: the Docker Compose target runs the
-real review pipeline; the AWS target still runs a mock review stage. That gap is
+real review pipeline; the AWS target runs the same chain in a container-image
+Lambda against Bedrock but is untested live and not at spend parity. That gap is
 deliberate and tracked by its own milestone. `docs/REVIEW-GUIDE.md` has the
 detail.

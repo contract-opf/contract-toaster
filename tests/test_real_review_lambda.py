@@ -95,6 +95,8 @@ ALLOWED_RESULT_KEYS = frozenset(
         "output_s3_key",
         "analysis_s3_key",
         "summary",
+        "model_calls_made",
+        "failing_stage",
         "semaphore_acquired",
         "semaphore_wait_attempts",
         "semaphore_give_up",
@@ -121,6 +123,8 @@ def _event(playbook_id: str, **extra: Any) -> dict[str, Any]:
         "owner_sub": OWNER_SUB,
         "playbook_id": playbook_id,
         "upload_s3_key": UPLOAD_KEY,
+        # What the submission recorded: the active registry bundle's raw-bytes hash.
+        "release_bundle_hash": handler_mod._registry_bundle_hash(playbook_id),
         "semaphore_acquired": True,
         "semaphore_wait_attempts": 0,
         "semaphore_give_up": False,
@@ -266,6 +270,16 @@ class TestRealChainOverFakeModel(unittest.TestCase):
             analysis = json.loads(h.read(result["analysis_s3_key"]))
             self.assertEqual(analysis["decision"], "REQUEST_CHANGE")
             self.assertIn("One issue identified", analysis["summary"])
+            # Model provenance: ids only.
+            self.assertEqual(
+                analysis["model_ids"],
+                {
+                    "primary_model_id": model_client.primary_model_id(),
+                    "critic_model_id": model_client.critic_model_id(),
+                },
+            )
+            # Spend: the stage reports how many model calls it made (a number).
+            self.assertEqual(result["model_calls_made"], 2)
             self.assertNotIn("redline_bytes", analysis)
 
     def test_smoke_fixture_accept_against_the_production_sample_playbook(self) -> None:
@@ -319,6 +333,8 @@ class TestFailuresMapToErrorReasons(unittest.TestCase):
             )
             self.assertIsNone(result["decision"])
             self.assertEqual(result["reason"], "model_rate_limited")
+            self.assertEqual(result["failing_stage"], "run_review")
+            self.assertEqual(result["model_calls_made"], 1, "a failed call can still be billed")
             self.assertIsNone(result["output_s3_key"])
             self.assertNotIn(secret, json.dumps(result))
             _assert_pointer_only(self, result)
@@ -331,6 +347,8 @@ class TestFailuresMapToErrorReasons(unittest.TestCase):
         self.assertEqual(result["reason"], "unknown_playbook")
         self.assertIsNone(result["output_s3_key"])
         self.assertEqual(client.calls, 0)
+        self.assertEqual(result["model_calls_made"], 0)
+        self.assertEqual(result["failing_stage"], "run_review")
         self.assertIs(result["semaphore_acquired"], True, "flags carried on the error path too")
 
     def test_fail_closed_spine_result_is_error_with_the_spines_reason(self) -> None:
@@ -411,6 +429,147 @@ class TestFailuresMapToErrorReasons(unittest.TestCase):
         joined = "\n".join(logs.output)
         self.assertIn("model_unavailable", joined)
         self.assertNotIn(secret, joined)
+
+
+class TestReleaseBundleIsVerified(unittest.TestCase):
+    """The review must run the bundle it was submitted against."""
+
+    def _run(self, **extra: Any) -> dict[str, Any]:
+        client = _RaisingClient(RuntimeError("must not be called"))
+        result = handler_mod.run_review_stage(
+            _event("synthetic-generic", **extra), s3_client=None, client=client
+        )
+        self.assertEqual(client.calls, 0, "no model call, no S3 read before the bundle is verified")
+        return result
+
+    def test_matching_hash_is_the_sha256_of_the_registry_file_bytes(self) -> None:
+        import hashlib
+
+        entry = handler_mod.playbook_registry.resolve_playbook("synthetic-generic")
+        expected = "sha256:" + hashlib.sha256(Path(entry.playbook_path).read_bytes()).hexdigest()
+        self.assertEqual(handler_mod._registry_bundle_hash("synthetic-generic"), expected)
+        # ... the very format reviews.py requires an active v1 row to carry.
+        self.assertIn("_v1_row_matches_registry_bytes", (BACKEND_SRC / "reviews.py").read_text())
+
+    def test_mismatched_hash_fails_closed_with_the_bundle_token(self) -> None:
+        result = self._run(release_bundle_hash="sha256:" + "0" * 64)
+        self.assertIsNone(result["decision"])
+        self.assertEqual(result["reason"], "submission_time_bundle_retired")
+        self.assertEqual(result["failing_stage"], "run_review")
+        self.assertIsNone(result["output_s3_key"])
+        self.assertEqual(result["model_calls_made"], 0)
+
+    def test_missing_hash_fails_closed(self) -> None:
+        result = self._run(release_bundle_hash=None)
+        self.assertEqual(result["reason"], "submission_time_bundle_retired")
+
+
+class TestOutputsWritesCarryTheKmsEncryptionContext(unittest.TestCase):
+    """The outputs CMK denies GenerateDataKey without the context (moto does
+    not enforce it), so assert on the put_object kwargs themselves."""
+
+    KEY_ID = "arn:aws:kms:us-east-1:123456789012:key/00000000-0000-4000-8000-000000000001"
+
+    def _run_recording(self, client: Any, docx: bytes) -> list[dict[str, Any]]:
+        puts: list[dict[str, Any]] = []
+        with _Harness(docx) as h:
+            real_put = h.s3.put_object
+
+            class Recorder:
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(h.s3, name)
+
+                def put_object(self, **kwargs: Any) -> Any:
+                    puts.append(dict(kwargs))
+                    return real_put(
+                        **{
+                            k: v
+                            for k, v in kwargs.items()
+                            if not k.startswith("SSE") and k != "ServerSideEncryption"
+                        }
+                    )
+
+            with mock.patch.dict(os.environ, {"OUTPUTS_KMS_KEY_ID": self.KEY_ID}):
+                handler_mod.run_review_stage(
+                    _event("synthetic-generic"), s3_client=Recorder(), client=client
+                )
+        return puts
+
+    def test_every_outputs_put_carries_context_key_and_aws_kms(self) -> None:
+        import base64
+
+        docx = real_review._canonical_planted_draft()
+        client = _fake_client(
+            real_review._primary_request_change_response(docx),
+            real_review._critic_no_delta_response(docx),
+        )
+        puts = self._run_recording(client, docx)
+        keys = sorted(p["Key"] for p in puts)
+        self.assertIn(f"outputs/{REVIEW_ID}/out.docx", keys)
+        self.assertIn(f"outputs/{REVIEW_ID}/analysis.json", keys)
+        for put in puts:
+            self.assertEqual(put["ServerSideEncryption"], "aws:kms", put["Key"])
+            self.assertEqual(put["SSEKMSKeyId"], self.KEY_ID)
+            context = json.loads(base64.b64decode(put["SSEKMSEncryptionContext"]))
+            self.assertEqual(
+                context,
+                {
+                    "contract-toaster:data-class": "outputs",
+                    "contract-toaster:review-id": REVIEW_ID,
+                },
+                put["Key"],
+            )
+
+    def test_attempt_diagnostics_write_carries_it_too(self) -> None:
+        import base64
+
+        bundle_primary = model_client.primary_model_id()
+        bundle_critic = model_client.critic_model_id()
+        client = model_client.FakeBedrockClient(
+            {bundle_primary: ["not json"] * 8, bundle_critic: ["not json"] * 8}
+        )
+        puts = self._run_recording(client, real_review._canonical_planted_draft())
+        diag = [p for p in puts if p["Key"].endswith("attempt-diagnostics.json")]
+        self.assertTrue(diag, "the failed attempts write a diagnostics artifact")
+        for put in diag:
+            self.assertIn("SSEKMSEncryptionContext", put)
+            self.assertEqual(
+                json.loads(base64.b64decode(put["SSEKMSEncryptionContext"]))[
+                    "contract-toaster:review-id"
+                ],
+                REVIEW_ID,
+            )
+
+    def test_no_kms_kwargs_without_a_configured_outputs_key(self) -> None:
+        """minimal profile: no outputs CMK, no key policy, no context."""
+        docx = real_review._canonical_planted_draft()
+        client = _fake_client(
+            real_review._primary_request_change_response(docx),
+            real_review._critic_no_delta_response(docx),
+        )
+        puts: list[dict[str, Any]] = []
+        with _Harness(docx) as h:
+
+            class Recorder:
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(h.s3, name)
+
+                def put_object(self, **kwargs: Any) -> Any:
+                    puts.append(dict(kwargs))
+                    return h.s3.put_object(**kwargs)
+
+            env = {k: v for k, v in os.environ.items() if k != "OUTPUTS_KMS_KEY_ID"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                handler_mod.run_review_stage(
+                    _event("synthetic-generic"), s3_client=Recorder(), client=client
+                )
+        self.assertTrue(puts)
+        for put in puts:
+            self.assertNotIn("SSEKMSEncryptionContext", put)
+
+    def test_the_synthesized_template_hands_the_function_the_key_id(self) -> None:
+        text = (REPO_ROOT / "infra" / "lib" / "nested" / "pipeline-stack.ts").read_text()
+        self.assertIn("OUTPUTS_KMS_KEY_ID: outputsBucket.encryptionKey.keyArn", text)
 
 
 class TestModelIdsFollowThePolicy(unittest.TestCase):
@@ -511,6 +670,8 @@ def _run_tests() -> int:
     for case in (
         TestRealChainOverFakeModel,
         TestFailuresMapToErrorReasons,
+        TestReleaseBundleIsVerified,
+        TestOutputsWritesCarryTheKmsEncryptionContext,
         TestModelIdsFollowThePolicy,
         TestImageDefinition,
     ):

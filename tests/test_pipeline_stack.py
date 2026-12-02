@@ -233,18 +233,34 @@ def check_b_stage_skeleton_real_review_task() -> list[str]:
         and bool(re.search(r"\.next\(reviewStage\)\s*\.next\(redlineStage\)", text)),
         "the state machine's review task invokes the real review function, between mark-running and redline",
     )
+    # The no-retry property itself is asserted on the SYNTHESIZED state machine
+    # (Check K): CDK's LambdaInvoke adds its own default Retry, which a source
+    # string cannot see. Here only that the review stage is wired with the
+    # opt-outs at all.
     failures += _assert(
-        "retry: false" in text and "'RunReview'" in text,
-        "the review stage opts out of the state-machine retry (paid, non-idempotent, minutes long)",
+        "retry: false" in text
+        and "'RunReview'" in text
+        and "retryOnServiceExceptions: false" in text,
+        "the review stage opts out of both the custom and CDK's default Retry",
     )
-    # Timeout sanity: the Lambda must be able to finish a multi-minute two-pass
-    # review but stay inside the execution-level timeout.
+    # Timeout budget: the execution timeout must cover the WHOLE worst-case
+    # path -- semaphore wait + review task (+ its slack) + downstream margin --
+    # or a late-starting review TIMED_OUTs with no Catch and no slot release.
     m = re.search(r"const REVIEW_STAGE_TIMEOUT = cdk\.Duration\.minutes\((\d+)\)", text)
     e = re.search(r"const EXECUTION_TIMEOUT = cdk\.Duration\.minutes\((\d+)\)", text)
+    w = re.search(r"const SEMAPHORE_WAIT_SECONDS = (\d+);", text)
+    a = re.search(r"const MAX_SEMAPHORE_WAIT_ATTEMPTS = (\d+);", text)
+    ok = all(x is not None for x in (m, e, w, a))
+    if ok:
+        review, execution = int(m.group(1)), int(e.group(1))
+        wait_minutes = int(w.group(1)) * int(a.group(1)) / 60
+        needed = wait_minutes + review + 1 + 3  # task slack + downstream margin
     failures += _assert(
-        m is not None and e is not None and 5 <= int(m.group(1)) < int(e.group(1)) <= 15,
-        "REVIEW_STAGE_TIMEOUT fits a multi-minute review and sits inside EXECUTION_TIMEOUT (<= 15 min)",
-        f"review={m.group(1) if m else None} execution={e.group(1) if e else None}",
+        ok and 5 <= review <= 15 and needed <= execution,
+        "EXECUTION_TIMEOUT covers semaphore wait + review task (+1 slack) + 3 min downstream; "
+        "REVIEW_STAGE_TIMEOUT fits a multi-minute review under the 15-min Lambda ceiling",
+        f"review={m.group(1) if m else None} execution={e.group(1) if e else None} "
+        f"wait={wait_minutes if ok else None} needed={needed if ok else None}",
     )
 
     if REVIEW_STAGE_PY_PATH.is_file():
@@ -703,7 +719,58 @@ def check_k_cdk_synth() -> list[str]:
         f"stdout (last 1200 chars): {result.stdout[-1200:]}\n"
         f"stderr (last 1200 chars): {result.stderr[-1200:]}",
     )
+    if result.returncode == 0:
+        failures += _check_synthesized_review_stage()
 
+    return failures
+
+
+def _check_synthesized_review_stage() -> list[str]:
+    """Assertions against the SYNTHESIZED state machine (issue #29)."""
+    failures: list[str] = []
+    candidates = sorted((INFRA / "cdk.out").glob("*Pipeline*.nested.template.json"))
+    if len(candidates) != 1:
+        return _assert(False, "exactly one synthesized Pipeline nested template", str(candidates))
+    template = json.loads(candidates[0].read_text(encoding="utf-8"))
+    machine = next(
+        r for r in template["Resources"].values() if r["Type"] == "AWS::StepFunctions::StateMachine"
+    )
+    definition = machine["Properties"]["DefinitionString"]
+    raw = (
+        "".join(p if isinstance(p, str) else "" for p in definition["Fn::Join"][1])
+        if isinstance(definition, dict)
+        else definition
+    )
+    asl = json.loads(raw)
+    states = asl["States"]
+
+    review = states.get("ReviewStage")
+    failures += _assert(review is not None, "synthesized state machine has a ReviewStage state")
+    if review is None:
+        return failures
+    failures += _assert(
+        not review.get("Retry"),
+        "synthesized ReviewStage has NO Retry (CDK's default LambdaInvoke retry is disabled)",
+        f"Retry={review.get('Retry')}",
+    )
+    failures += _assert(
+        len(review.get("Catch", [])) == 1,
+        "synthesized ReviewStage has its Catch to the per-stage error transition",
+    )
+    failures += _assert(
+        "MockReviewStage" not in states and "PrimaryReviewMock" not in json.dumps(states),
+        "synthesized state machine has no mock review state",
+    )
+    # Budget, on the synthesized values: wait loop + review task + downstream.
+    wait = states["WaitForSemaphoreSlot"]["Seconds"]
+    ts_text = _read(PIPELINE_STACK_PATH)
+    attempts = int(re.search(r"const MAX_SEMAPHORE_WAIT_ATTEMPTS = (\d+);", ts_text).group(1))
+    needed = wait * attempts + review["TimeoutSeconds"] + 3 * 60
+    failures += _assert(
+        asl["TimeoutSeconds"] >= needed,
+        "synthesized execution TimeoutSeconds covers wait budget + ReviewStage timeout + 3 min",
+        f"TimeoutSeconds={asl['TimeoutSeconds']} needed={needed}",
+    )
     return failures
 
 

@@ -652,6 +652,62 @@ class TestSettleSpendDecrementsDailySpend(MotoSubmissionsMixin, unittest.TestCas
             0 + _persist_module.MOCK_PIPELINE_ACTUAL_USD_CENTS,
         )
 
+    def _persist_with_reservation(self, event_extra: dict) -> dict:
+        ddb = FakeDynamoDBResource(self.submissions_table)
+        orig_boto3 = _persist_module.boto3
+        _persist_module.boto3 = Boto3Stub(ddb)
+        self.addCleanup(lambda: setattr(_persist_module, "boto3", orig_boto3))
+        stored = _persist_module.compute_worst_case_reservation_usd_cents() + 77
+        spend_date = _today()
+        table = ddb.Table(os.environ["DAILY_SPEND_TABLE"])
+        table.items[spend_date] = {
+            "spend_date": spend_date,
+            "reserved_usd_cents": stored,
+            "daily_cap_usd_cents": 100000,
+        }
+        self.seed_submission(
+            {
+                "idempotency_key": "idem-persist-calls",
+                "review_id": "review-persist-calls",
+                "spend_reservation_id": "res-persist-calls",
+                "spend_reservation_usd_cents": stored,
+            }
+        )
+        _persist_module.handler({"review_id": "review-persist-calls", **event_extra})
+        row = dict(table.items[spend_date])
+        row["_stored"] = stored
+        return row
+
+    def test_a_review_that_made_model_calls_keeps_its_reservation_as_the_charge(self):
+        """Issue #29: the real review stage spends real money but measures no
+        cost, so persist must not refund the reservation as if it were free
+        (the daily cap would stop bounding spend). It settles AT the reserved
+        amount: `reserved` is unchanged-in-effect and `settled` carries it."""
+        row = self._persist_with_reservation({"model_calls_made": 2})
+        self.assertEqual(row["settled_usd_cents"], row["_stored"])
+        self.assertEqual(row["reserved_usd_cents"], row["_stored"])  # delta 0: nothing refunded
+
+    def test_a_failed_model_call_counts_as_a_model_call(self):
+        row = self._persist_with_reservation(
+            {"model_calls_made": 1, "reason": "model_rate_limited"}
+        )
+        self.assertEqual(row["settled_usd_cents"], row["_stored"])
+
+    def test_a_review_that_made_no_model_calls_is_still_refunded(self):
+        row = self._persist_with_reservation({"model_calls_made": 0})
+        self.assertEqual(row["reserved_usd_cents"], 0)
+        self.assertEqual(row.get("settled_usd_cents", 0), 0)
+
+    def test_settled_cents_ignores_a_bool_negative_or_absent_count(self):
+        for extra in ({}, {"model_calls_made": True}, {"model_calls_made": -3}):
+            self.assertEqual(_persist_module._settled_cents(extra, 500), 0, extra)
+
+    def test_settled_cents_helper_falls_back_to_the_worst_case_for_a_legacy_row(self):
+        self.assertEqual(
+            _persist_module._settled_cents({"model_calls_made": 1}, None),
+            _persist_module.compute_worst_case_reservation_usd_cents(),
+        )
+
 
 # ---------------------------------------------------------------------------
 # (c) Orphan reconciler's dead-execution path credits daily_spend for real

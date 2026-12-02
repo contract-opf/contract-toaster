@@ -381,6 +381,27 @@ class TestEveryOtherWriter(unittest.TestCase):
             )
         self.assert_error_row(self._row(), "playbook_coming_soon")
 
+    def test_the_aws_persist_lambda_stamps_failing_stage_and_failed_at_on_error(self) -> None:
+        """Issue #29 (#616 parity): a payload-carried ERROR from the review stage
+        names the stage it failed in, and carries the moment it failed."""
+        persist = _load_persist_handler()
+        self._seed_running_row()
+        with patch.object(persist, "REVIEWS_TABLE", self.table.name):
+            persist._write_terminal_reviews_state(
+                {
+                    "review_id": REVIEW_ID,
+                    "decision": None,
+                    "reason": "model_rate_limited",
+                    "failing_stage": "run_review",
+                },
+                self.ddb,
+            )
+        row = self._row()
+        self.assert_error_row(row, "model_rate_limited")
+        self.assertEqual(row["failing_stage"], "run_review")
+        self.assertTrue(row["failed_at"])
+        self.assertNotIn("completed_at", row)
+
 
 # ---------------------------------------------------------------------------
 # 4. Which ERROR results withhold output -- both variants.

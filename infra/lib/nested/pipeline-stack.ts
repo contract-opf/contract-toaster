@@ -70,15 +70,26 @@ const MAX_RETRIES = 1; // max_retries_per_pass -- one bounded structured-output 
 const PRIMARY_MODEL_ID = 'anthropic.claude-opus-4-8';
 const CRITIC_MODEL_ID = 'anthropic.claude-opus-4-8';
 
-/** Maximum plausible review duration (execution-level timeout backstop). */
-const EXECUTION_TIMEOUT = cdk.Duration.minutes(15);
+/**
+ * Execution-level timeout backstop. It must cover the WHOLE worst-case path,
+ * not just the review: the bounded semaphore wait (SEMAPHORE_WAIT_SECONDS x
+ * MAX_SEMAPHORE_WAIT_ATTEMPTS = 5 min) + the review task (REVIEW_STAGE_TIMEOUT
+ * + 1 min of task slack = 14 min) + the stages after it (redline, persist,
+ * audit, release: seconds, budgeted at 3 min) = 22 min, plus margin -> 25.
+ * An execution that hit a state-machine timeout would end TIMED_OUT with no
+ * Catch, no TransitionToError and no slot release, so a late-starting review
+ * must never be able to. tests/test_pipeline_stack.py Check B asserts this sum
+ * against the synthesized state machine. The semaphore lease (LEASE_SECONDS)
+ * follows this value.
+ */
+const EXECUTION_TIMEOUT = cdk.Duration.minutes(25);
 
 /**
  * Review-stage Lambda timeout (issue #29). A two-pass review is minutes of
  * sequential model calls; 13 minutes sits under the Lambda ceiling (15) and
- * leaves the stages around it room inside EXECUTION_TIMEOUT. The Step
- * Functions task timeout for the stage is this plus a minute of slack, so the
- * Lambda's own (clean) timeout is what normally fires first.
+ * leaves room inside EXECUTION_TIMEOUT (see its budget). The Step Functions
+ * task timeout for the stage is this plus a minute of slack, so the Lambda's
+ * own (clean) timeout is what normally fires first.
  */
 const REVIEW_STAGE_TIMEOUT = cdk.Duration.minutes(13);
 
@@ -509,10 +520,12 @@ def handler(event, context):
     // only when a file the image actually copies moves.
     //
     // TIMEOUT / MEMORY: a two-pass review of a long document is minutes of
-    // sequential Opus calls. 13 minutes leaves room under both the Lambda
-    // ceiling (15) and the state machine's EXECUTION_TIMEOUT (15) for the
-    // stages around it; a review that outlives it fails closed to ERROR.
-    // 2048 MB buys proportionally more CPU for the docx/OOXML work.
+    // sequential Opus calls. 13 minutes is under the Lambda ceiling (15); the
+    // execution timeout (25) is sized so the semaphore wait (5) + this task
+    // (13 + 1 slack) + the downstream stages (3) always fit inside it, so a
+    // review that outlives the Lambda fails closed through the Catch to ERROR
+    // rather than TIMING_OUT the whole execution. 2048 MB buys proportionally
+    // more CPU for the docx/OOXML work.
     //
     // IAM: pipelineReviewRole -- bedrock:InvokeModel on the exact model ARNs,
     // uploads read, outputs write-only (see that role's AC B note). Reads no
@@ -528,7 +541,15 @@ def handler(event, context):
       role: this.pipelineReviewRole,
       timeout: REVIEW_STAGE_TIMEOUT,
       memorySize: 2048,
-      environment: stageEnv,
+      environment: {
+        ...stageEnv,
+        // Hardened profile only: the outputs CMK's key policy requires an
+        // encryption context on every write; the handler stamps it (see
+        // infra/lambda/review_stage/handler.py _EncryptionContextS3).
+        ...(outputsBucket.encryptionKey
+          ? { OUTPUTS_KMS_KEY_ID: outputsBucket.encryptionKey.keyArn }
+          : {}),
+      },
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
 
@@ -635,9 +656,9 @@ def release(event, context):
 `.trim(),
     );
 
-    // 15s wait x 20 max attempts = 5 minutes of bounded waiting for a slot,
-    // leaving comfortable headroom under EXECUTION_TIMEOUT (15 minutes) for
-    // the actual pipeline stages once a slot is acquired.
+    // 15s wait x 20 max attempts = 5 minutes of bounded waiting for a slot.
+    // EXECUTION_TIMEOUT (25 minutes) is budgeted to cover this wait PLUS the
+    // full review task and the stages after it (see its comment).
     const SEMAPHORE_WAIT_SECONDS = 15;
     const MAX_SEMAPHORE_WAIT_ATTEMPTS = 20;
 
@@ -849,8 +870,9 @@ def handler(event, context):
       idSuffix: string,
       // Issue #29: the review stage makes paid, non-idempotent model calls and
       // runs for minutes, so it must NOT be re-run by a state-machine retry
-      // (a second attempt would bill the whole review again and could not
-      // fit in EXECUTION_TIMEOUT anyway). Every other stage keeps the retry.
+      // (a second attempt would bill the whole review again, and the review
+      // task's own LambdaInvoke default retry is turned off separately via
+      // `retryOnServiceExceptions: false`). Every other stage keeps the retry.
       options: { retry?: boolean } = {},
     ): sfn.TaskStateBase => {
       if (options.retry !== false) {
@@ -918,6 +940,11 @@ def handler(event, context):
       payload: sfn.TaskInput.fromJsonPathAt('$'),
       outputPath: '$.Payload',
       timeout: REVIEW_STAGE_TIMEOUT.plus(cdk.Duration.minutes(1)),
+      // CDK's LambdaInvoke adds its OWN default Retry (MaxAttempts 6 on
+      // Lambda.ServiceException, ClientExecutionTimeoutException, ...) unless
+      // told not to; `withStageErrorHandling`'s `retry: false` only skips ours.
+      // A retry would bill the whole paid review again.
+      retryOnServiceExceptions: false,
     });
     withStageErrorHandling(reviewStage, 'run_review', 'RunReview', { retry: false });
 

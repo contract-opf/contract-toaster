@@ -337,6 +337,7 @@ def _pointer_only_initial_input(playbook_id: str = "synthetic-generic") -> dict[
         "owner_sub": real_lambda.OWNER_SUB,
         "playbook_id": playbook_id,
         "upload_s3_key": real_lambda.UPLOAD_KEY,
+        "release_bundle_hash": review_stage_handler._registry_bundle_hash(playbook_id),
     }
 
 

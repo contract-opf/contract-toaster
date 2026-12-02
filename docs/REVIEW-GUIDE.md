@@ -43,9 +43,14 @@ advice.
   model and a fake S3) and `cdk synth` stages it, but it has never run against
   a deployed stack or real Bedrock, and it is **not at spend parity**: it holds
   no DynamoDB access, so it reserves no Floor-judge top-up and persist still
-  settles at $0 (#240). It also has no runtime active-bundle re-verification
-  and cannot see an admin-uploaded OPF bundle (only the checked-in registry
-  bundle). The owner decision of 2026-07-14 deferring AWS real-pipeline
+  keeps the whole reservation as the charge for any review that made a model
+  call instead of settling actual cost (#240). It also has no runtime
+  active-bundle re-verification (it checks the submission's bundle hash against
+  the registry file it carries and fails closed on a mismatch) and cannot see
+  an admin-uploaded OPF bundle (only the checked-in registry bundle). It uses
+  the **Bedrock model policy's** model ids, not the ones a bundle names, so the
+  sample bundle's Sonnet critic runs as Opus 4.8 on AWS (the IAM grant covers
+  exactly the policy's models); the ids used are recorded in `analysis.json`. The owner decision of 2026-07-14 deferring AWS real-pipeline
   acceptance still stands; its milestone ("AWS real-pipeline acceptance —
   deferred") is what tracks the live proof, so Phase 2 completing on the Docker
   Compose target is still not cross-deployment parity.
