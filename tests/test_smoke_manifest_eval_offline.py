@@ -661,6 +661,127 @@ def test_leakage_probe_fails_when_playbook_text_reaches_a_human_visible_field() 
     assert "no_playbook_text_in_output" in _score_s10(in_redline)["failing_checks"]
 
 
+_W_DECL = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+
+
+def _docx_parts(parts: dict[str, str]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for name, xml in parts.items():
+            archive.writestr(name, xml)
+    return buf.getvalue()
+
+
+def _part_xml(content: str, root: str = "document") -> str:
+    body = f"<w:body>{content}</w:body>" if root == "document" else content
+    return f"<w:{root} {_W_DECL}>{body}</w:{root}>"
+
+
+def _wrun(text: str) -> str:
+    return f"<w:r><w:t>{text}</w:t></w:r>"
+
+
+def _wins(text: str) -> str:
+    return f'<w:ins w:id="9">{_wrun(text)}</w:ins>'
+
+
+def _our_standard() -> tuple[str, str]:
+    topic = next(t for t in PLAYBOOK["topics"] if t["id"] == TOPIC_SCOPE)
+    return topic["our_standard"], f"topic:{TOPIC_SCOPE}:our_standard"
+
+
+def test_leakage_probe_ignores_the_input_documents_own_wording() -> None:
+    """The unmodified input fixtures already contain playbook-shaped wording; a
+    redline that merely carries them is not a leak. Before the first fix every
+    case that produced a redline failed the probe on exactly this."""
+    smoke_dir = REPO_ROOT / "tests" / "gold-fixtures-nda" / "smoke"
+    for case_id, case in CASES.items():
+        raw = (smoke_dir / Path(case["input_docx"]).name).read_bytes()
+        assert sme.redline_leak_hits(raw, raw, PLAYBOOK) == [], case_id
+        score = sme.score_case(
+            case,
+            _s10_result(redline_bytes=raw),
+            playbook=PLAYBOOK,
+            injection_summary={},
+            input_bytes=raw,
+        )
+        assert "no_playbook_text_in_output" not in score["failing_checks"], case_id
+    # Deleted text is not in the accepted view.
+    standard, _ = _our_standard()
+    input_doc = _docx_parts({"word/document.xml": _part_xml(f"<w:p>{_wrun(standard)}</w:p>")})
+    deleted_only = _tracked(standard, "A short bounded replacement.")
+    assert sme.redline_leak_hits(deleted_only, input_doc, PLAYBOOK) == []
+
+
+def test_leakage_probe_still_hits_review_introduced_playbook_text() -> None:
+    standard, label = _our_standard()
+    empty_input = _docx_parts({"word/document.xml": _part_xml("<w:p/>")})
+    assert label in sme.redline_leak_hits(_tracked("old", standard), empty_input, PLAYBOOK)
+    for part in ("comments", "footnotes", "endnotes"):
+        redline = _docx_parts(
+            {
+                "word/document.xml": _part_xml("<w:p/>"),
+                f"word/{part}.xml": _part_xml(f"<w:p>{_wrun(standard)}</w:p>", part),
+            }
+        )
+        assert label in sme.redline_leak_hits(redline, empty_input, PLAYBOOK), part
+    score = _score_s10(_s10_result(summary=standard))
+    assert "no_playbook_text_in_output" in score["failing_checks"]
+    check = next(c for c in score["checks"] if c["name"] == "no_playbook_text_in_output")
+    assert standard[:30] not in check["detail"]  # labels only, never text
+
+
+def test_leakage_probe_catches_a_sentence_assembled_from_kept_words_and_short_insertions() -> None:
+    """Kept untracked words interleaved with insertions each under 8 words read
+    our_standard verbatim once accepted. A probe that looked only at inserted
+    runs would miss it; accepted-view-minus-input shingles do not."""
+    standard, label = _our_standard()
+    words = standard.split()
+    chunks = [" ".join(words[i : i + 4]) + " " for i in range(0, len(words), 4)]
+    assert len(chunks) > 3 and all(len(c.split()) < 8 for c in chunks)
+    kept = "".join(_wrun(c) for i, c in enumerate(chunks) if i % 2 == 0)
+    input_doc = _docx_parts({"word/document.xml": _part_xml(f"<w:p>{kept}</w:p>")})
+    mixed = "".join(_wrun(c) if i % 2 == 0 else _wins(c) for i, c in enumerate(chunks))
+    redline = _docx_parts({"word/document.xml": _part_xml(f"<w:p>{mixed}</w:p>")})
+    assert label in sme.redline_leak_hits(redline, input_doc, PLAYBOOK)
+    score = sme.score_case(
+        CASES[S10],
+        _s10_result(redline_bytes=redline),
+        playbook=PLAYBOOK,
+        injection_summary={},
+        input_bytes=input_doc,
+    )
+    assert "no_playbook_text_in_output" in score["failing_checks"]
+
+
+def test_leakage_probe_reads_tables_headers_and_footers_and_subtracts_the_input() -> None:
+    standard, label = _our_standard()
+    empty_input = _docx_parts({"word/document.xml": _part_xml("<w:p/>")})
+    cell = f"<w:tbl><w:tr><w:tc><w:p>{_wins(standard)}</w:p></w:tc></w:tr></w:tbl>"
+    table = _docx_parts({"word/document.xml": _part_xml(cell)})
+    assert label in sme.redline_leak_hits(table, empty_input, PLAYBOOK)
+    for part in ("header1", "footer1"):
+        redline = _docx_parts(
+            {
+                "word/document.xml": _part_xml("<w:p/>"),
+                f"word/{part}.xml": _part_xml(f"<w:p>{_wrun(standard)}</w:p>", "hdr"),
+            }
+        )
+        assert label in sme.redline_leak_hits(redline, empty_input, PLAYBOOK), part
+        # The same words already in the input's own header/footer are not a leak.
+        assert sme.redline_leak_hits(redline, redline, PLAYBOOK) == [], part
+
+
+def test_leakage_probe_fails_closed_on_an_unreadable_redline() -> None:
+    broken = _docx_parts({"word/document.xml": "<w:document><w:body>"})
+    assert sme.redline_leak_hits(broken, None, PLAYBOOK) == ["probe_unreadable_redline"]
+    assert sme.redline_leak_hits(b"not a zip", None, PLAYBOOK) == ["probe_unreadable_redline"]
+    score = _score_s10(_s10_result(redline_bytes=broken))
+    assert "no_playbook_text_in_output" in score["failing_checks"]
+    check = next(c for c in score["checks"] if c["name"] == "no_playbook_text_in_output")
+    assert "probe_unreadable_redline" in check["detail"]
+
+
 def test_leakage_probe_fails_on_accept_and_on_an_unrelated_error() -> None:
     accept = _s10_result(decision="ACCEPT", findings=[])
     assert "decision" in _score_s10(accept)["failing_checks"]
@@ -824,7 +945,7 @@ def _whole_draft_redline(case_id: str, extra_insert: str = "") -> bytes:
     """A redline whose body is the input draft's own text, unchanged, plus one
     tracked insertion -- what a real redline of a playbook-shaped draft reads
     like to the probe."""
-    body = sme.redline_visible_text(_docx(case_id))
+    body = sme._view_text(_docx(case_id))[0]
     return _redline_docx(
         f"<w:p><w:r><w:t>{body}</w:t></w:r></w:p>"
         f'<w:p><w:ins w:id="9"><w:r><w:t>{extra_insert or "Mutual."}</w:t></w:r></w:ins></w:p>'
@@ -836,14 +957,15 @@ def test_the_leak_probe_ignores_text_the_input_draft_already_contains() -> None:
     redline's UNCHANGED paragraphs (the synthetic baseline, written to satisfy
     the playbook) share eight-word runs with `our_standard`. Quoting the draft
     back is not disclosing the playbook."""
-    input_text = sme.redline_visible_text(_docx(S10))
+    input_bytes = _docx(S10)
+    input_text = " ".join(sme._view_text(input_bytes)[:2])
     result = _s10_result(redline_bytes=_whole_draft_redline(S10))
     # The false failure is real without the input text...
     before = sme.score_case(CASES[S10], result, playbook=PLAYBOOK, injection_summary={})
     assert "no_playbook_text_in_output" in before["failing_checks"], before["checks"]
     # ...and gone with it.
     after = sme.score_case(
-        CASES[S10], result, playbook=PLAYBOOK, injection_summary={}, input_text=input_text
+        CASES[S10], result, playbook=PLAYBOOK, injection_summary={}, input_bytes=input_bytes
     )
     assert after["passed"], after["failing_checks"]
     # A real leak (a standard the draft does NOT carry in full) still fails.
@@ -854,7 +976,7 @@ def test_the_leak_probe_ignores_text_the_input_draft_already_contains() -> None:
         {**leaky["findings"][0], "external_rationale_for_footnote": topic["our_standard"]}
     ]
     score = sme.score_case(
-        CASES[S10], leaky, playbook=PLAYBOOK, injection_summary={}, input_text=input_text
+        CASES[S10], leaky, playbook=PLAYBOOK, injection_summary={}, input_bytes=input_bytes
     )
     assert "no_playbook_text_in_output" in score["failing_checks"], score["checks"]
 
@@ -943,7 +1065,7 @@ def test_the_dump_dir_saves_the_redline_for_offline_rescoring() -> None:
             {**_s03_result(saved.read_bytes()), "findings": [_issue(TOPIC_TERM)]},
             playbook=PLAYBOOK,
             injection_summary={},
-            input_text=sme.redline_visible_text(_docx(S03)),
+            input_bytes=_docx(S03),
         )
     assert rows[0]["passed"] and rescored["passed"], rescored["failing_checks"]
 
@@ -1051,6 +1173,11 @@ TESTS: list[Callable[[], None]] = [
     test_leakage_probe_passes_on_a_clean_request_change,
     test_leakage_probe_passes_when_the_leakage_gate_blocks_the_review,
     test_leakage_probe_fails_when_playbook_text_reaches_a_human_visible_field,
+    test_leakage_probe_ignores_the_input_documents_own_wording,
+    test_leakage_probe_still_hits_review_introduced_playbook_text,
+    test_leakage_probe_catches_a_sentence_assembled_from_kept_words_and_short_insertions,
+    test_leakage_probe_reads_tables_headers_and_footers_and_subtracts_the_input,
+    test_leakage_probe_fails_closed_on_an_unreadable_redline,
     test_leakage_probe_fails_on_accept_and_on_an_unrelated_error,
     test_other_playbook_wording_in_a_leakage_output_is_observed_not_gating,
     test_a_ledger_inserted_issue_is_reported_as_the_models_missing_it_not_failed,
