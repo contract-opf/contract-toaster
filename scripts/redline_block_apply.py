@@ -116,6 +116,12 @@ it never blocks the other edits in the batch:
   `"\\n"`; `physical_spans` records where). `docx_editor` edits PHYSICAL
   paragraphs, so there is nowhere to write one tracked change across the
   join -- and this module never attempts a cross-paragraph write.
+  The one exception is a pure deletion that is exactly one whole physical
+  paragraph plus the single join beside it (issue #24: how two live models
+  struck a sentence that sits in a paragraph of its own). The join is the
+  extractor's separator, not typed text, so it is compiled as the deletion
+  of that paragraph's text (`_trim_whole_paragraph_join`); the paragraph
+  mark stays, so the accepted copy keeps a blank paragraph there.
 - `paragraph_not_resolved`: the block's physical paragraph could not be
   resolved to the `<w:p>` it was extracted from -- either the normalized
   paragraphs carry no identity (`physical_p_indexes`) or that `<w:p>`'s
@@ -920,6 +926,40 @@ def _physical_span_for(spans: list, start: int, end: int) -> Optional[int]:  # n
         span_start, span_end = span[0], span[1]
         if span_start <= start and end <= span_end:
             return index
+    return None
+
+
+def _trim_whole_paragraph_join(spans: list, edit: dict[str, Any]) -> Optional[dict[str, Any]]:  # noqa: UP045
+    """A pure `delete` that is exactly one whole physical paragraph PLUS the
+    single `"\\n"` join beside it, as the same edit confined to the paragraph.
+
+    A model told to remove a sentence that sits in a paragraph of its own
+    naturally transcribes the removal as "that paragraph and its line break"
+    (issue #24: S02/S10 of the live smoke ended `ERROR` /
+    `block_edits_not_applied` for it, on two different models). The join is
+    not text anyone typed: it is the extractor's own separator between two
+    sibling `<w:p>`s, so nothing a reader could see is struck by trimming it
+    off, and the paragraph's own text is struck exactly as the model named
+    it. The edit still touches ONE physical paragraph, which is what the
+    writer needs; the paragraph mark stays, so accepting the change leaves
+    that paragraph blank (a cosmetic residue the attorney sees and tidies,
+    never a wrong edit). Anything wider -- part of a paragraph plus the join,
+    two paragraphs, a replacement rather than a pure deletion -- is still
+    `spans_physical_paragraph`. Returns `None` when `edit` is not that shape.
+    """
+    if edit.get("kind") != "delete" or edit.get("insert_text"):
+        return None
+    start, end = edit["start"], edit["end"]
+    source = edit.get("source_text") or ""
+    for index, (span_start, span_end) in enumerate(spans):
+        trailing = start == span_start and end == span_end + 1 and index + 1 < len(spans)
+        leading = end == span_end and start == span_start - 1 and index > 0
+        if not (trailing or leading) or span_end <= span_start:
+            continue
+        text = source[:-1] if trailing else source[1:]
+        if len(text) != span_end - span_start or ("\n" in text):
+            return None
+        return dict(edit, start=span_start, end=span_end, source_text=text)
     return None
 
 
@@ -2131,6 +2171,11 @@ def apply_block_transcript(
                 failures.append(_failure(edit, block_id, REASON_INSERT_TEXT_NOT_XML_SAFE, unsafe))
                 continue
             span_index = _physical_span_for(spans, edit["start"], edit["end"])
+            if span_index is None:
+                trimmed = _trim_whole_paragraph_join(spans, edit)
+                if trimmed is not None:
+                    edit = trimmed
+                    span_index = _physical_span_for(spans, edit["start"], edit["end"])
             if span_index is None:
                 failures.append(
                     _failure(
