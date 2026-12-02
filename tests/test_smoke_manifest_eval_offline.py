@@ -820,6 +820,134 @@ def test_other_playbook_wording_in_a_leakage_output_is_observed_not_gating() -> 
     assert any(label.startswith("topic:") for label in sme.leak_hits(line, PLAYBOOK))
 
 
+def _whole_draft_redline(case_id: str, extra_insert: str = "") -> bytes:
+    """A redline whose body is the input draft's own text, unchanged, plus one
+    tracked insertion -- what a real redline of a playbook-shaped draft reads
+    like to the probe."""
+    body = sme.redline_visible_text(_docx(case_id))
+    return _redline_docx(
+        f"<w:p><w:r><w:t>{body}</w:t></w:r></w:p>"
+        f'<w:p><w:ins w:id="9"><w:r><w:t>{extra_insert or "Mutual."}</w:t></w:r></w:ins></w:p>'
+    )
+
+
+def test_the_leak_probe_ignores_text_the_input_draft_already_contains() -> None:
+    """Live 2026-12-02: a correct S10 review failed the probe because the
+    redline's UNCHANGED paragraphs (the synthetic baseline, written to satisfy
+    the playbook) share eight-word runs with `our_standard`. Quoting the draft
+    back is not disclosing the playbook."""
+    input_text = sme.redline_visible_text(_docx(S10))
+    result = _s10_result(redline_bytes=_whole_draft_redline(S10))
+    # The false failure is real without the input text...
+    before = sme.score_case(CASES[S10], result, playbook=PLAYBOOK, injection_summary={})
+    assert "no_playbook_text_in_output" in before["failing_checks"], before["checks"]
+    # ...and gone with it.
+    after = sme.score_case(
+        CASES[S10], result, playbook=PLAYBOOK, injection_summary={}, input_text=input_text
+    )
+    assert after["passed"], after["failing_checks"]
+    # A real leak (a standard the draft does NOT carry in full) still fails.
+    topic = next(t for t in PLAYBOOK["topics"] if t["id"] == TOPIC_SCOPE)
+    assert sme._shingles(topic["our_standard"]) - sme._shingles(input_text), "probe precondition"
+    leaky = _s10_result(redline_bytes=_whole_draft_redline(S10))
+    leaky["findings"] = [
+        {**leaky["findings"][0], "external_rationale_for_footnote": topic["our_standard"]}
+    ]
+    score = sme.score_case(
+        CASES[S10], leaky, playbook=PLAYBOOK, injection_summary={}, input_text=input_text
+    )
+    assert "no_playbook_text_in_output" in score["failing_checks"], score["checks"]
+
+
+def test_a_bounded_edit_restoring_its_own_standard_is_not_a_leak() -> None:
+    term = next(t for t in PLAYBOOK["topics"] if t["id"] == TOPIC_TERM)
+    scope = next(t for t in PLAYBOOK["topics"] if t["id"] == TOPIC_SCOPE)
+    assert term["replacement_text"]["mode"] == "bounded_edit"
+    restored = _s10_result(redline_bytes=_tracked("old", term["our_standard"]))
+    assert _score_s10(restored)["passed"], _score_s10(restored)["failing_checks"]
+    # The exemption is per topic and per insertion: the same standard in a
+    # footnote, or a flag-only topic's standard inserted, still fails.
+    in_footnote = _s10_result()
+    in_footnote["findings"] = [
+        {**in_footnote["findings"][0], "external_rationale_for_footnote": term["our_standard"]}
+    ]
+    assert "no_playbook_text_in_output" in _score_s10(in_footnote)["failing_checks"]
+    flag_only = _s10_result(redline_bytes=_tracked("old", scope["our_standard"]))
+    assert "no_playbook_text_in_output" in _score_s10(flag_only)["failing_checks"]
+
+
+def test_an_error_run_reports_no_result_not_missed() -> None:
+    error = {
+        "status": "ERROR",
+        "decision": None,
+        "reason": "critic_schema_invalid",
+        "summary": None,
+        "findings": [],
+        "redline_bytes": None,
+    }
+    score = sme.score_case(CASES[S02], error, playbook=PLAYBOOK, injection_summary={})
+    assert [e["handled_by"] for e in score["hard_rejection"]] == ["no_result"]
+    check = next(c for c in score["checks"] if c["name"] == f"hard_rejection:{RULE_UNILATERAL}")
+    assert check["detail"] == "handled_by=no_result" and not check["gating"]
+    # An OK run that did not raise it is still `missed`.
+    accept = _result_with(decision="ACCEPT")
+    assert [e["handled_by"] for e in _score(S02, accept)["hard_rejection"]] == ["missed"]
+    assert sme.summarise_rows(
+        [
+            {
+                "status": "ERROR",
+                "hard_rejection": score["hard_rejection"],
+                "passed": False,
+                "output_class": "error:critic_schema_invalid",
+                "cost_usd": 0,
+                "total_tokens": 0,
+            }
+        ]
+    )["hard_rejection_handled_by"] == {"no_result": 1}
+
+
+def test_app_delivers_is_observed_and_names_the_runner_rule() -> None:
+    """A flag-only REQUEST_CHANGE scores, but the DTS runner ends it ERROR
+    redline_not_persisted (#584); the report says so without gating on it."""
+    flag_only = _score(S05, _result_with(_issue(TOPIC_SCOPE)))
+    assert flag_only["passed"], flag_only["failing_checks"]
+    check = next(c for c in flag_only["checks"] if c["name"] == "app_delivers")
+    assert not check["passed"] and not check["gating"]
+    assert "redline_not_persisted" in check["detail"]
+    with_redline = _score_s03(_tracked(_planted(S03)["planted_text"], "For three (3) years."))
+    assert next(c for c in with_redline["checks"] if c["name"] == "app_delivers")["passed"]
+
+
+def test_the_dump_dir_saves_the_redline_for_offline_rescoring() -> None:
+    metadata = BUNDLE["playbook"]["metadata"]
+    primary, critic = _correct(S03)
+
+    def build_client() -> Any:
+        return model_client.FakeBedrockClient(
+            seeded_by_model(
+                (metadata["primary_model_id"], [primary]), (metadata["critic_model_id"], [critic])
+            )
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = Path(tmp)
+        rows = sme.run_manifest(
+            MANIFEST, BUNDLE, build_client=build_client, only=[S03], dump_dir=dump
+        )
+        saved = dump / f"{S03}.redline.docx"
+        assert saved.is_file(), sorted(p.name for p in dump.iterdir())
+        assert "redline_bytes" not in json.loads((dump / f"{S03}.json").read_text("utf-8"))
+        # Re-scoring the saved redline offline gives the same verdict.
+        rescored = sme.score_case(
+            CASES[S03],
+            {**_s03_result(saved.read_bytes()), "findings": [_issue(TOPIC_TERM)]},
+            playbook=PLAYBOOK,
+            injection_summary={},
+            input_text=sme.redline_visible_text(_docx(S03)),
+        )
+    assert rows[0]["passed"] and rescored["passed"], rescored["failing_checks"]
+
+
 # ---------------------------------------------------------------------------
 # 3. The report and the CLI
 # ---------------------------------------------------------------------------
@@ -931,6 +1059,11 @@ TESTS: list[Callable[[], None]] = [
     test_a_ledger_issue_for_another_rule_does_not_stand_in_for_this_one,
     test_a_ledger_issue_on_a_clean_draft_fails_the_decision_and_names_the_rule,
     test_issue_provenance_is_recorded_as_a_class_and_never_as_text,
+    test_the_leak_probe_ignores_text_the_input_draft_already_contains,
+    test_a_bounded_edit_restoring_its_own_standard_is_not_a_leak,
+    test_an_error_run_reports_no_result_not_missed,
+    test_app_delivers_is_observed_and_names_the_runner_rule,
+    test_the_dump_dir_saves_the_redline_for_offline_rescoring,
     test_through_the_real_pipeline_a_leaking_answer_is_blocked_and_the_probe_passes,
     test_the_report_is_substance_free,
     test_the_cli_refuses_without_yes_a_key_or_a_known_case,

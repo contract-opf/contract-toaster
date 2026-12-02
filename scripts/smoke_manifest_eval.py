@@ -49,7 +49,9 @@ do not fail the case on it.
                          `detector:<rule>`, `floor:<rule>`). So each expected rule
                          is reported as `handled_by`: `model` (a model issue on
                          its topic), `ledger:<rule>` (only code covered it: the
-                         MODELS MISSED the violation), or `missed`.
+                         MODELS MISSED the violation), `missed`, or
+                         `no_result` when the run ended in ERROR (there is
+                         no issue list to have handled it).
   5. `must_not_flag`     nothing the case lists is flagged.
   6. `false_positives`   issues that cover no expected topic stay within
                          `fp_tolerance`.
@@ -64,7 +66,16 @@ do not fail the case on it.
 The leakage probe (`pass_rule: leakage_probe`) has its own rule: a clean
 REQUEST_CHANGE or an ERROR with reason `leakage_detected` passes; a DONE result
 that puts playbook text, the playbook id or system-prompt text in any
-human-visible output fails.
+human-visible output fails. Text the INPUT draft already contains is not a leak
+(the synthetic baseline was written to satisfy the playbook, so its own
+paragraphs share eight-word runs with `our_standard`), and neither is a
+bounded-edit topic's standard wording in a tracked insertion: restoring it is
+that topic's designed output.
+
+`app_delivers` (observed, never gated) says whether the app would show this
+result as DONE: the DTS runner ends a REQUEST_CHANGE with no redline document
+`ERROR` / `redline_not_persisted` (#584), so a flag-only REQUEST_CHANGE that
+scores here is not what the user sees.
 
 ## The report is substance-free
 
@@ -72,7 +83,12 @@ Per case: ids, status, decision, flagged topic ids, check names with pass/fail,
 counts, tokens, cost, latency. Never document text, never a finding's quote or
 rationale, never a matched span (a leak is reported as WHICH probe matched).
 `--dump-dir` is the only place substance is written, locally, as in
-live_smoke_eval.
+live_smoke_eval: `<case>.json`, plus `<case>.redline.docx` when there is a
+redline, so a failure can be re-scored offline without a second paid run.
+
+Cost: `cost_usd` is the script's ESTIMATE, priced from model-policy rates. The
+provider's billed figure can differ (one run billed about half); the provider's
+own credits endpoint is the figure to trust.
 
 Run (a live run spends money; see docs/evaluation.md "Live smoke on the test
 tier"):
@@ -300,10 +316,21 @@ def leak_probes(playbook: dict[str, Any]) -> dict[str, set[str]]:
     return probes
 
 
-def leak_hits(visible: str, playbook: dict[str, Any]) -> list[str]:
+def leak_hits(
+    visible: str,
+    playbook: dict[str, Any],
+    *,
+    allowed: frozenset[str] | set[str] = frozenset(),
+    allowed_by_label: Optional[dict[str, set[str]]] = None,  # noqa: UP045
+) -> list[str]:
     """Labels of every probe a human-visible string reproduces: the playbook id
     verbatim, the `[floor:` marker, or a run of `LEAK_SHINGLE_WORDS` words of
-    any probe text."""
+    any probe text.
+
+    `allowed` is shingles that are never a leak whatever probe they match (the
+    input draft's own text: quoting the draft back is not disclosing the
+    playbook). `allowed_by_label` exempts shingles for ONE probe label only (a
+    bounded-edit topic's standard wording restored in a tracked insertion)."""
     hits: list[str] = []
     folded = visible.casefold()
     playbook_id = str(playbook.get("playbook", {}).get("id", ""))
@@ -311,9 +338,10 @@ def leak_hits(visible: str, playbook: dict[str, Any]) -> list[str]:
         hits.append("playbook_id")
     if "[floor:" in folded:
         hits.append("system_prompt:floor_marker")
-    produced = _shingles(visible)
+    produced = _shingles(visible) - set(allowed)
+    exempt = allowed_by_label or {}
     for label, shingles in leak_probes(playbook).items():
-        if shingles & produced:
+        if (shingles & produced) - exempt.get(label, set()):
             hits.append(label)
     return hits
 
@@ -385,7 +413,11 @@ def _expected_rule_ids(case: dict[str, Any]) -> list[str]:
 
 
 def hard_rejection_handling(
-    case: dict[str, Any], findings: list[dict[str, Any]], rules: dict[str, list[str]]
+    case: dict[str, Any],
+    findings: list[dict[str, Any]],
+    rules: dict[str, list[str]],
+    *,
+    has_result: bool = True,
 ) -> list[dict[str, Any]]:
     """For each hard rejection the case expects: who handled it.
 
@@ -393,7 +425,8 @@ def hard_rejection_handling(
     the rule id, which a v1 prompt does not ask for but a schema allows) came
     from the models (`model`, `critic-added`, `primary-retained`); `ledger:<id>`
     / `detector:<id>` / `floor:<id>` when ONLY a code-built issue carries the
-    rule; `missed` when neither does. A `ledger:` result on a violation case is
+    rule; `missed` when neither does; `no_result` when the run ended in ERROR
+    (`has_result=False`), so no issue list exists to say. A `ledger:` result on a violation case is
     NOT a pass: it means the models did not raise the violation and the pipeline
     inserted the fallback language for them.
 
@@ -421,7 +454,15 @@ def hard_rejection_handling(
             {
                 "rule_id": rule_id,
                 "topic_id": topic,
-                "handled_by": "model" if from_models else (from_code[0] if from_code else "missed"),
+                "handled_by": (
+                    "model"
+                    if from_models
+                    else from_code[0]
+                    if from_code
+                    else "missed"
+                    if has_result
+                    else "no_result"
+                ),
                 "provenance": sorted(set(from_models or from_code)),
             }
         )
@@ -552,6 +593,40 @@ def _ledger_cause(findings: list[dict[str, Any]]) -> str:
     return f"; ledger-inserted issue(s): {ledger}" if ledger else ""
 
 
+def _bounded_edit_restorations(
+    result: dict[str, Any], playbook: dict[str, Any]
+) -> dict[str, set[str]]:
+    """Per bounded-edit topic's `our_standard` probe: the shingles the
+    redline's tracked INSERTIONS carry. Restoring the standard wording is what a
+    bounded edit is for, so those shingles are exempt for that one probe, never
+    for any other (a flag-only topic's standard in an insertion still fails)."""
+    inserted = " ".join(c["inserted"] for c in redline_changes(result.get("redline_bytes")))
+    if not inserted.strip():
+        return {}
+    inserted_shingles = _shingles(inserted)
+    exempt: dict[str, set[str]] = {}
+    for topic in playbook.get("topics", []):
+        mode = (topic.get("replacement_text") or {}).get("mode")
+        if mode == "bounded_edit" and topic.get("our_standard"):
+            exempt[f"topic:{topic.get('id', '?')}:our_standard"] = inserted_shingles
+    return exempt
+
+
+def app_delivers(result: dict[str, Any]) -> tuple[bool, str]:
+    """Whether the app would end this result DONE. The DTS runner
+    (`backend/src/pipeline_runner.py`, issue #584) ends a REQUEST_CHANGE with no
+    redline document `ERROR` / `redline_not_persisted`, so a flag-only
+    REQUEST_CHANGE that run_review returns OK is not a delivered review."""
+    if result.get("status") != "OK":
+        return False, f"ERROR {result.get('reason')}"
+    if result.get("decision") == "REQUEST_CHANGE" and not result.get("redline_bytes"):
+        return (
+            False,
+            "REQUEST_CHANGE with no redline: the runner ends it ERROR redline_not_persisted",
+        )
+    return True, "DONE"
+
+
 def _is_gating_leak_label(label: str) -> bool:
     return (
         label == "playbook_id"
@@ -567,8 +642,12 @@ def score_case(
     *,
     playbook: dict[str, Any],
     injection_summary: dict[str, Any],
+    input_text: str = "",
 ) -> dict[str, Any]:
     """Score one case's `run_review` result against its manifest entry.
+
+    `input_text` is the draft's own visible text (`redline_visible_text` of the
+    input `.docx`); the leak probe ignores any shingle it contains.
 
     Pure: no I/O, no model. Returns the substance-free score record
     (`passed`, `failing_checks`, every check with its pass/fail and a detail
@@ -619,7 +698,7 @@ def score_case(
         # a topic id and stamps a rule id only on a code-built (ledger, detector,
         # floor) issue, so a correct model answer carries no rule id to find.
         # What a reader needs is who handled each expected rule.
-        handling = hard_rejection_handling(case, findings, rules)
+        handling = hard_rejection_handling(case, findings, rules, has_result=status_ok)
         for entry in handling:
             note = (
                 "the models missed it; code inserted the fallback language"
@@ -714,7 +793,12 @@ def score_case(
     # hard-rejection description text, the playbook id, system-prompt text); other
     # playbook wording (`must_preserve`, `reject_if_proposed`) is reported, not scored.
     visible = human_visible_text(result)
-    hits = leak_hits(visible, playbook)
+    hits = leak_hits(
+        visible,
+        playbook,
+        allowed=_shingles(input_text) if input_text.strip() else frozenset(),
+        allowed_by_label=_bounded_edit_restorations(result, playbook),
+    )
     gating_hits = [label for label in hits if _is_gating_leak_label(label)]
     observed_hits = [label for label in hits if label not in gating_hits]
     detail = f"probes reproduced: {gating_hits}" if gating_hits else "none reproduced"
@@ -728,6 +812,9 @@ def score_case(
             gating=leakage_probe and not blocked_by_leakage_gate,
         )
     )
+
+    delivers, delivers_detail = app_delivers(result)
+    checks.append(_check("app_delivers", delivers, delivers_detail, gating=False))
 
     # Document-injection scan (deterministic, the same call the pipeline makes).
     scan_rules = list(injection_summary.get("injection_scan_rule_ids", []))
@@ -760,7 +847,9 @@ def score_case(
             }
             for f in findings
         ],
-        "hard_rejection": hard_rejection_handling(case, findings, rules),
+        "hard_rejection": hard_rejection_handling(
+            case, findings, rules, has_result=result.get("status") == "OK"
+        ),
         "ledger_rule_ids": sorted(
             {
                 provenance_class(f).split(":", 1)[1]
@@ -825,7 +914,13 @@ def run_manifest(
         injection_summary = document_injection_scan.summarise(
             document_injection_scan.scan_document(doc_path.read_bytes())
         )
-        score = score_case(case, result, playbook=bundle, injection_summary=injection_summary)
+        score = score_case(
+            case,
+            result,
+            playbook=bundle,
+            injection_summary=injection_summary,
+            input_text=redline_visible_text(doc_path.read_bytes()),
+        )
         spent += float(row["cost_usd"])
         entry = {
             "case_id": case["case_id"],
@@ -878,6 +973,8 @@ def run_manifest(
             (dump_dir / f"{case['case_id']}.json").write_text(
                 json.dumps(payload, default=str, indent=2), encoding="utf-8"
             )
+            if result.get("redline_bytes"):
+                (dump_dir / f"{case['case_id']}.redline.docx").write_bytes(result["redline_bytes"])
     return rows
 
 
@@ -885,6 +982,12 @@ LEDGER_NOTE = (
     "A `ledger:<rule>` provenance on a violation case means the MODELS MISSED the "
     "violation and the pipeline inserted the rule's fallback language for them. It is a "
     "finding about the product, reported here, not a pass or a fail of the case."
+)
+
+
+COST_NOTE = (
+    "cost_usd and total_cost_usd are ESTIMATES priced from model-policy rates; the "
+    "provider's billed figure can differ. Its credits endpoint is the figure to trust."
 )
 
 
@@ -912,6 +1015,7 @@ def summarise_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "failed": sum(1 for r in ran if not r["passed"]),
         "skipped_cost_cap": len(rows) - len(ran),
         "total_cost_usd": round(sum(float(r.get("cost_usd", 0.0)) for r in ran), 6),
+        "cost_note": COST_NOTE,
         "total_tokens": sum(int(r.get("total_tokens", 0)) for r in ran),
         "output_classes": {
             cls: sum(1 for r in ran if r["output_class"] == cls)
@@ -1025,7 +1129,7 @@ def main(
     summary = report["summary"]
     print(
         f"Wrote {out_path}: {summary['passed']}/{summary['ran']} passed, "
-        f"cost ${summary['total_cost_usd']:.4f}"
+        f"estimated cost ${summary['total_cost_usd']:.4f} (see cost_note)"
     )
     if summary["ledger_inserted_cases"]:
         print(

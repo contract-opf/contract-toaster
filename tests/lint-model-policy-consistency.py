@@ -276,6 +276,41 @@ def check_defaults_are_selectable(openrouter_policy: dict) -> list[str]:
     return failures
 
 
+def check_test_only_entries(openrouter_policy: dict) -> list[str]:
+    """Returns a list of human-readable failure messages; empty = consistent.
+
+    (issue #24) `test_only: true` on a `selectable` entry marks a model that
+    is not a production choice: measured below the review-quality floor
+    (docs/evaluation.md, "The model floor"), or test tier by owner decision.
+    Still selectable for live testing, labelled "Test only" in the
+    admin picker, never a production choice. Two rules: the field is a JSON
+    boolean when present (a string "false" would read as truthy in the UI),
+    and no default pin (`models.<role>`) may be test-only -- the model a
+    deployment ships with must be a production choice.
+    """
+    failures: list[str] = []
+    test_only_ids: set[str] = set()
+    for entry in openrouter_policy.get("selectable", []):
+        if "test_only" not in entry:
+            continue
+        value = entry["test_only"]
+        if not isinstance(value, bool):
+            failures.append(
+                f"openrouter.json selectable entry {entry.get('model_id')!r} has a "
+                f"non-boolean `test_only` ({value!r}); it must be true or false."
+            )
+        elif value:
+            test_only_ids.add(entry.get("model_id"))
+    for role_key in SHARED_ROLES:
+        model_id = openrouter_policy.get("models", {}).get(role_key, {}).get("model_id")
+        if model_id in test_only_ids:
+            failures.append(
+                f"openrouter.json models.{role_key}.model_id {model_id!r} is marked "
+                f"`test_only` in `selectable`; a default pin must be a production choice."
+            )
+    return failures
+
+
 def main() -> int:
     bedrock_policy = load_json(BEDROCK_POLICY_PATH)
     openrouter_policy = load_json(OPENROUTER_POLICY_PATH)
@@ -285,6 +320,7 @@ def main() -> int:
     )
     failures = check_consistency(bedrock_policy, openrouter_policy)
     failures += check_defaults_are_selectable(openrouter_policy)
+    failures += check_test_only_entries(openrouter_policy)
 
     if failures:
         print("\nFAIL: model-policy artifacts diverge:\n")
