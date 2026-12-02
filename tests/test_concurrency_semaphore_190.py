@@ -24,7 +24,7 @@ just the .ts source):
      ExtractStage: to a Wait/retry loop and/or a fail branch, never
      proceeding straight into the real pipeline.
   D. The false branch does not skip forward past ExtractStage into any other
-     real pipeline stage either (RetrieveStage, MockReviewStage,
+     real pipeline stage either (RetrieveStage, ReviewStage,
      RedlineStage, PersistStage, AuditStage) -- i.e. only the
      semaphore_acquired == true branch reaches ExtractStage, and no other
      state in the Choice's targets is a real pipeline stage.
@@ -37,15 +37,15 @@ just the .ts source):
      the counter even if it were ever able to reach the release state.
   G. BEHAVIORAL (review round 1): a full successful review, run through the
      REAL acquire()/release() Lambda source (extracted from the inline TS
-     string, not re-implemented) and the REAL infra/lambda/mock_review/
+     string, not re-implemented) and the REAL infra/lambda/review_stage/
      handler.py and infra/lambda/persist/handler.py, round-trips
      current_count back to its pre-acquire baseline. Check F only regexed
      release()'s SOURCE for the flag-guard; it never exercised the actual
-     acquire -> extract -> retrieve -> mock_review -> redline -> persist ->
+     acquire -> extract -> retrieve -> review -> redline -> persist ->
      audit -> release payload flow. Every stage LambdaInvoke in
      pipeline-stack.ts uses `outputPath: '$.Payload'` with no `resultPath`
-     merge, so a stage that returns a fresh dict (mock_review's canned
-     results) silently drops any field -- including semaphore_acquired --
+     merge, so a stage that returns a fresh dict (the review stage's
+     pointer-only result) silently drops any field -- including semaphore_acquired --
      that isn't explicitly threaded through it. That would make Check F's
      guard a permanent no-op on every successful review: current_count
      would leak upward by one on every success and never come back down,
@@ -83,7 +83,7 @@ PIPELINE_STACK_PATH = INFRA / "lib" / "nested" / "pipeline-stack.ts"
 REAL_PIPELINE_STAGE_NAMES = {
     "ExtractStage",
     "RetrieveStage",
-    "MockReviewStage",
+    "ReviewStage",
     "RedlineStage",
     "PersistStage",
     "AuditStage",
@@ -389,7 +389,7 @@ def check_f_release_guarded_on_payload_flag() -> list[str]:
 
 # ---------------------------------------------------------------------------
 # Check G -- behavioral: current_count round-trips through the REAL stage
-# chain (acquire -> extract -> retrieve -> mock_review -> redline -> persist
+# chain (acquire -> extract -> retrieve -> review -> redline -> persist
 # -> audit -> release), catching the leak Check F's source-shape regex
 # cannot see.
 # ---------------------------------------------------------------------------
@@ -453,7 +453,7 @@ class _FakeSemaphoreTable:
 
 def _run_real_stage_chain_and_get_final_count(semaphore_src: str, stub_src: str) -> int:
     """Runs one full successful review through the REAL acquire()/release()
-    source (extracted from pipeline-stack.ts) and the REAL mock_review/
+    source (extracted from pipeline-stack.ts) and the REAL review_stage/
     persist Lambda handlers, threading each stage's return value into the
     next exactly as `outputPath: '$.Payload'` does (full replacement, no
     merge). Returns the semaphore table's current_count after release()."""
@@ -502,17 +502,21 @@ def _run_real_stage_chain_and_get_final_count(semaphore_src: str, stub_src: str)
         exec(compile(stub_src, "<pipeline-stack.ts:stubHandlerCode>", "exec"), stub_ns)  # noqa: S102
         stub_handler = stub_ns["handler"]
 
-        # 3. The REAL mock_review handler -- the culprit stage (issue #190
-        #    review round 1): it returns a fresh dict with no semaphore_*
-        #    fields unless the handler explicitly carries them forward.
-        mock_review_path = REPO_ROOT / "infra" / "lambda" / "mock_review" / "handler.py"
-        mock_review_spec = importlib.util.spec_from_file_location(
-            "mock_review_handler_190_check_g",
-            mock_review_path,
+        # 3. The REAL review-stage handler -- the stage that replaces the
+        #    culprit of issue #190 review round 1: it returns a fresh dict
+        #    with no semaphore_* fields unless the handler explicitly carries
+        #    them forward. The event below names an UNREGISTERED playbook, so
+        #    the handler fails closed (reason `unknown_playbook`) before it
+        #    reads S3 or calls a model -- no network, no spend -- while still
+        #    exercising the real handler's return-payload construction, which
+        #    is the part that must carry the semaphore flags.
+        review_stage_path = REPO_ROOT / "infra" / "lambda" / "review_stage" / "handler.py"
+        review_stage_spec = importlib.util.spec_from_file_location(
+            "review_stage_handler_190_check_g",
+            review_stage_path,
         )
-        mock_review_module = importlib.util.module_from_spec(mock_review_spec)
-        mock_review_spec.loader.exec_module(mock_review_module)
-        mock_review_module.MOCK_REVIEW_DELAY_SECONDS = 0  # keep the test fast
+        review_stage_module = importlib.util.module_from_spec(review_stage_spec)
+        review_stage_spec.loader.exec_module(review_stage_module)
 
         # 4. The REAL persist handler, pointed at an always-empty fake
         #    submissions table (its documented no-op branch).
@@ -544,7 +548,7 @@ def _run_real_stage_chain_and_get_final_count(semaphore_src: str, stub_src: str)
 
         # Drive one full successful review through the exact stage order
         # pipeline-stack.ts wires: acquireSlot -> extract -> retrieve ->
-        # mockReview -> redline -> persist -> audit -> releaseSlot.
+        # review -> redline -> persist -> audit -> releaseSlot.
         review_id = f"review-190-check-g-{uuid.uuid4()}"
         event = {
             "review_id": review_id,
@@ -559,7 +563,7 @@ def _run_real_stage_chain_and_get_final_count(semaphore_src: str, stub_src: str)
 
         event = stub_handler(event, None)  # ExtractStage
         event = stub_handler(event, None)  # RetrieveStage
-        event = mock_review_module.handler(event, None)  # MockReviewStage
+        event = review_stage_module.handler(event, None)  # ReviewStage
         event = stub_handler(event, None)  # RedlineStage
         event = persist_module.handler(event, None)  # PersistStage
         event = stub_handler(event, None)  # AuditStage
@@ -607,7 +611,7 @@ def check_g_counter_round_trips_through_real_stage_chain() -> list[str]:
     except Exception as exc:  # noqa: BLE001
         return _assert(
             False,
-            "acquire -> extract -> retrieve -> mock_review -> redline -> persist -> "
+            "acquire -> extract -> retrieve -> review -> redline -> persist -> "
             "audit -> release runs cleanly end-to-end",
             f"{type(exc).__name__}: {exc}",
         )

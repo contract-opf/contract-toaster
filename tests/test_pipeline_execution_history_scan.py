@@ -9,16 +9,18 @@ The #59 AC in infra/lib/nested/app-stack.ts:33-39 ("EXECUTION-HISTORY
 SUBSTANCE SCAN") called for "a pipeline integration test that executes the
 state machine and asserts via GetExecutionHistory that no state input/output
 contains document text, prompt text, or model output." What shipped instead
-(tests/test_pipeline_stack.py, check_b_stage_skeleton_mock_task) is a static
-regex over infra/lambda/mock_review/handler.py's SOURCE TEXT — it never runs
-anything, and would keep passing even if a future handler built a leaking
-payload field under a differently-named variable.
+(tests/test_pipeline_stack.py, check_b_stage_skeleton) was a static regex over
+the review handler's SOURCE TEXT — it never ran anything, and would keep
+passing even if a future handler built a leaking payload field under a
+differently-named variable.
 
 This module is the real runtime check: it actually EXECUTES the pipeline's
-stage chain (using the real infra/lambda/mock_review/handler.py, imported and
-invoked, plus the same pass-through behavior as the other stages' inline
-stub code in infra/lib/nested/pipeline-stack.ts — `def handler(event,
-context): return event`), builds a GetExecutionHistory-shaped list of
+stage chain (using the real infra/lambda/review_stage/handler.py — since
+issue #29 the REAL review, run over a fake model and moto S3 — and the real
+infra/lambda/redline/handler.py, imported and invoked, plus the same
+pass-through behavior as the other stages' inline stub code in
+infra/lib/nested/pipeline-stack.ts — `def handler(event, context): return
+event`), builds a GetExecutionHistory-shaped list of
 TaskStateEntered/TaskStateExited events carrying the REAL JSON that flowed
 into and out of every stage, and scans that JSON for document text, prompt
 text, retrieved-precedent text, or model output. Only pointers, hashes,
@@ -67,29 +69,43 @@ import json
 import sys
 import time  # noqa: F401
 import unittest
-import uuid
 from pathlib import Path
 from typing import Any, Callable  # noqa: UP035
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-MOCK_REVIEW_DIR = REPO_ROOT / "infra" / "lambda" / "mock_review"
+TESTS_DIR = REPO_ROOT / "tests"
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
 
-# Unconditional insert, deliberately NOT guarded by `not in sys.path`:
-# under pytest every infra/lambda/<bundle>/ directory is already on the
-# path (tests/conftest.py), and all six bundles contain a module named
-# `handler`. A guard would short-circuit here and leave the bare
-# `import handler` below bound to whichever bundle sits earlier on the
-# path instead of this one. See tests/README.md -> "The `handler`
-# collision".
-sys.path.insert(0, str(MOCK_REVIEW_DIR))
+# The real production handlers are loaded BY PATH under distinct module names,
+# never by a bare `import handler`: every infra/lambda/<bundle>/ directory has
+# a module named `handler`, and a bare import binds to whichever bundle is
+# earliest on sys.path. See tests/README.md -> "The `handler` collision".
+import test_real_review_lambda as real_lambda  # noqa: E402  (also loads the review handler)
 
-import handler as mock_review_handler  # noqa: E402  (real production handler)
+review_stage_handler = real_lambda.handler_mod  # real production handler (issue #29)
+
+
+def _load_by_path(module_name: str, path: Path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+redline_handler = _load_by_path(
+    "redline_handler_history_scan_166",
+    REPO_ROOT / "infra" / "lambda" / "redline" / "handler.py",
+)  # real production handler
 
 # ---------------------------------------------------------------------------
 # Fake GetExecutionHistory engine.
 #
 # Models the exact stage chain pipeline-stack.ts wires (acquireSlot ->
-# extract -> retrieve -> mockReview -> redline -> persist -> audit ->
+# extract -> retrieve -> review -> redline -> persist -> audit ->
 # releaseSlot; see tests/test_pipeline_stack.py Check B/C for the assertions
 # that this order/name set matches the real CDK definition) and records
 # TaskStateEntered / TaskStateExited history events carrying the REAL input
@@ -111,7 +127,7 @@ def _pass_through_stub(event: dict[str, Any]) -> dict[str, Any]:
 
 # Stage order + handler callables, mirroring pipeline-stack.ts's
 # `definition = acquireSlot.next(extractStage).next(retrieveStage)
-#   .next(mockReviewStage).next(redlineStage).next(persistStage)
+#   .next(reviewStage).next(redlineStage).next(persistStage)
 #   .next(auditStage).next(releaseSlot).next(succeed)`.
 StageHandler = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -126,34 +142,46 @@ def _release_slot_stub(event: dict[str, Any]) -> dict[str, Any]:
     return dict(event)
 
 
-def _mock_review_stage(event: dict[str, Any]) -> dict[str, Any]:
-    """Invokes the REAL production mock_review handler (not a re-implementation)."""
-    # Mirror the Lambda invocation contract: handler(event, context).
-    # Force the delay to 0 so the integration test stays fast (same
-    # MOCK_REVIEW_DELAY_SECONDS env-driven knob the real Lambda exposes).
-    original_delay = mock_review_handler.MOCK_REVIEW_DELAY_SECONDS
-    mock_review_handler.MOCK_REVIEW_DELAY_SECONDS = 0
-    try:
-        return mock_review_handler.handler(event, None)
-    finally:
-        mock_review_handler.MOCK_REVIEW_DELAY_SECONDS = original_delay
+def _real_stage_chain(
+    harness: Any, client: Any, review_wrapper: StageHandler | None = None
+) -> list[tuple[str, StageHandler]]:
+    """The chain with the REAL review and redline handlers wired to a moto S3
+    harness and a fake model client. `review_wrapper`, if given, post-processes
+    the review stage's output (used to inject a deliberate leak)."""
+
+    def _review_stage(event: dict[str, Any]) -> dict[str, Any]:
+        out = review_stage_handler.run_review_stage(event, s3_client=harness.s3, client=client)
+        return review_wrapper(out) if review_wrapper else out
+
+    def _redline_stage(event: dict[str, Any]) -> dict[str, Any]:
+        redline_handler._s3 = lambda: harness.s3  # type: ignore[assignment]
+        redline_handler.OUTPUTS_BUCKET = real_lambda.OUTPUTS_BUCKET
+        return redline_handler.handler(event, None)
+
+    return [
+        ("AcquireConcurrencySlot", _acquire_slot_stub),
+        ("ExtractStage", _pass_through_stub),
+        ("RetrieveStage", _pass_through_stub),
+        ("ReviewStage", _review_stage),
+        ("RedlineStage", _redline_stage),
+        ("PersistStage", _pass_through_stub),
+        ("AuditStage", _pass_through_stub),
+        ("ReleaseConcurrencySlot", _release_slot_stub),
+    ]
 
 
-DEFAULT_STAGE_CHAIN: list[tuple[str, StageHandler]] = [
-    ("AcquireConcurrencySlot", _acquire_slot_stub),
-    ("ExtractStage", _pass_through_stub),
-    ("RetrieveStage", _pass_through_stub),
-    ("MockReviewStage", _mock_review_stage),
-    ("RedlineStage", _pass_through_stub),
-    ("PersistStage", _pass_through_stub),
-    ("AuditStage", _pass_through_stub),
-    ("ReleaseConcurrencySlot", _release_slot_stub),
-]
+def _request_change_client() -> tuple[bytes, Any]:
+    docx = real_lambda.real_review._canonical_planted_draft()
+    client = real_lambda._fake_client(
+        real_lambda.real_review._primary_request_change_response(docx),
+        real_lambda.real_review._critic_no_delta_response(docx),
+    )
+    return docx, client
 
 
 def run_fake_execution(
     initial_input: dict[str, Any],
-    stage_chain: list[tuple[str, StageHandler]] | None = None,
+    stage_chain: list[tuple[str, StageHandler]],
 ) -> list[dict[str, Any]]:
     """Executes the stage chain in order, threading each stage's output into
     the next stage's input exactly like Step Functions' `outputPath:
@@ -165,7 +193,7 @@ def run_fake_execution(
     types GetExecutionHistory uses to carry state input/output JSON, per
     the AWS Step Functions API.
     """
-    chain = stage_chain if stage_chain is not None else DEFAULT_STAGE_CHAIN
+    chain = stage_chain
     history: list[dict[str, Any]] = []
     current = copy.deepcopy(initial_input)
     event_id = 0
@@ -236,10 +264,9 @@ _KNOWN_SHORT_FIXED_STRINGS = {
 # attorney-approval watermark string as an explicit entry, and the mock
 # review stage used to emit a `watermark` payload field. #513 retired both,
 # so nothing here names that string and no payload field carries one. What
-# keeps the short free-form values a payload legitimately carries (a canned
-# `summary`, a `reason` enum) from tripping the scan is the generic
-# short-string carve-out in `_looks_like_pointer_or_enum` below, not any
-# entry in this set.
+# keeps the short free-form values a payload legitimately carries (a `reason`
+# enum) from tripping the scan is the generic short-string carve-out in
+# `_looks_like_pointer_or_enum` below, not any entry in this set.
 
 
 def _looks_like_pointer_or_enum(value: str) -> bool:
@@ -303,49 +330,68 @@ def scan_execution_history_for_substance(history: list[dict[str, Any]]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _pointer_only_initial_input(playbook_id: str = "eiaa") -> dict[str, Any]:
-    review_id = f"review-{uuid.uuid4()}"
+def _pointer_only_initial_input(playbook_id: str = "synthetic-generic") -> dict[str, Any]:
+    review_id = real_lambda.REVIEW_ID
     return {
         "review_id": review_id,
-        "owner_sub": "owner-substance-scan-test",
+        "owner_sub": real_lambda.OWNER_SUB,
         "playbook_id": playbook_id,
-        "upload_s3_key": f"uploads/owner-substance-scan-test/{review_id}/in.docx",
+        "upload_s3_key": real_lambda.UPLOAD_KEY,
+        "release_bundle_hash": review_stage_handler._registry_bundle_hash(playbook_id),
     }
 
 
 class TestCleanExecutionPassesTheScan(unittest.TestCase):
-    """The real pipeline chain, run end-to-end with the real mock_review
-    handler, must produce an execution history with no substance leak --
-    this is the "positive" case proving the scan does not false-positive on
-    the actual production payload shape."""
+    """The real pipeline chain, run end-to-end with the real review and redline
+    handlers (a real two-pass review over a fake model), must produce an
+    execution history with no substance leak -- this is the "positive" case
+    proving the scan does not false-positive on the actual production payload
+    shape."""
 
-    def test_eiaa_playbook_full_chain_is_pointer_only(self):
-        history = run_fake_execution(_pointer_only_initial_input("eiaa"))
+    def test_request_change_full_chain_is_pointer_only(self):
+        docx, client = _request_change_client()
+        with real_lambda._Harness(docx) as h:
+            history = run_fake_execution(
+                _pointer_only_initial_input("synthetic-generic"), _real_stage_chain(h, client)
+            )
         self.assertGreater(len(history), 0)
         # Must not raise.
         scan_execution_history_for_substance(history)
 
-    def test_nda_playbook_full_chain_is_pointer_only(self):
-        history = run_fake_execution(_pointer_only_initial_input("nda"))
-        scan_execution_history_for_substance(history)
-
     def test_unknown_playbook_full_chain_is_pointer_only(self):
-        history = run_fake_execution(_pointer_only_initial_input("some-unlisted-playbook"))
+        docx, client = _request_change_client()
+        with real_lambda._Harness(docx) as h:
+            history = run_fake_execution(
+                _pointer_only_initial_input("some-unlisted-playbook"), _real_stage_chain(h, client)
+            )
         scan_execution_history_for_substance(history)
 
-    def test_history_actually_carries_the_mock_review_stage_output(self):
+    def test_history_actually_carries_the_review_stage_output(self):
         """Sanity check that the engine is really running the production
-        handler (not vacuously passing) -- the recorded output for
-        MockReviewStage must contain the real decision the handler computed."""
-        history = run_fake_execution(_pointer_only_initial_input("eiaa"))
-        mock_review_exit = next(
-            e
-            for e in history
-            if e["type"] == "TaskStateExited"
-            and e["stateExitedEventDetails"]["name"] == "MockReviewStage"
+        handlers (not vacuously passing) -- the recorded output for ReviewStage
+        must contain the real decision the review computed, and RedlineStage's
+        must carry the verified-object flag."""
+        docx, client = _request_change_client()
+        with real_lambda._Harness(docx) as h:
+            history = run_fake_execution(
+                _pointer_only_initial_input("synthetic-generic"), _real_stage_chain(h, client)
+            )
+
+        def _exit_output(name: str) -> dict[str, Any]:
+            event = next(
+                e
+                for e in history
+                if e["type"] == "TaskStateExited" and e["stateExitedEventDetails"]["name"] == name
+            )
+            return json.loads(event["stateExitedEventDetails"]["output"])
+
+        review_output = _exit_output("ReviewStage")
+        self.assertEqual(review_output["decision"], "REQUEST_CHANGE")
+        self.assertEqual(
+            review_output["output_s3_key"], f"outputs/{real_lambda.REVIEW_ID}/out.docx"
         )
-        output = json.loads(mock_review_exit["stateExitedEventDetails"]["output"])
-        self.assertEqual(output["decision"], "REQUEST_CHANGE")
+        self.assertNotIn("output_object_written", review_output)
+        self.assertTrue(_exit_output("RedlineStage")["output_object_written"])
 
 
 class TestSubstanceScanCatchesRegression(unittest.TestCase):
@@ -359,8 +405,8 @@ class TestSubstanceScanCatchesRegression(unittest.TestCase):
         def _regressed_redline_stage(event: dict[str, Any]) -> dict[str, Any]:
             out = dict(event)
             # Deliberately NOT named doc_text/document_content/document_body/
-            # full_text -- the static regex in tests/test_pipeline_stack.py
-            # check_b_stage_skeleton_mock_task would not catch this.
+            # full_text -- a static regex over the handler source would not
+            # catch this.
             out["clause_excerpt_for_debugging"] = (
                 "The Receiving Party shall not disclose Confidential "
                 "Information of the Disclosing Party to any third party "
@@ -370,15 +416,15 @@ class TestSubstanceScanCatchesRegression(unittest.TestCase):
             )
             return out
 
-        regressed_chain = list(DEFAULT_STAGE_CHAIN)
-        # Replace RedlineStage's handler in place, keeping every other stage
-        # identical to the real chain.
-        regressed_chain = [
-            (name, _regressed_redline_stage if name == "RedlineStage" else fn)
-            for name, fn in regressed_chain
-        ]
-
-        history = run_fake_execution(_pointer_only_initial_input("eiaa"), regressed_chain)
+        docx, client = _request_change_client()
+        with real_lambda._Harness(docx) as h:
+            # Replace RedlineStage's handler in place, keeping every other
+            # stage identical to the real chain.
+            regressed_chain = [
+                (name, _regressed_redline_stage if name == "RedlineStage" else fn)
+                for name, fn in _real_stage_chain(h, client)
+            ]
+            history = run_fake_execution(_pointer_only_initial_input(), regressed_chain)
 
         with self.assertRaises(SubstanceLeakError) as ctx:
             scan_execution_history_for_substance(history)
@@ -400,9 +446,8 @@ class TestScannerRejectsObviousModelOutputLeak(unittest.TestCase):
     """A model-output-shaped leak (long free text under any field name) in
     ANY stage's output must be caught, not just the redline stage."""
 
-    def test_leak_in_mock_review_output_itself_would_be_caught(self):
-        def _leaking_mock_review(event: dict[str, Any]) -> dict[str, Any]:
-            out = mock_review_handler.handler(event, None)
+    def test_leak_in_review_stage_output_itself_would_be_caught(self):
+        def _leak(out: dict[str, Any]) -> dict[str, Any]:
             out["primary_review_rationale"] = (
                 "Section 4.2's indemnification carve-out is unacceptable "
                 "because it shifts uncapped liability for third-party IP "
@@ -411,15 +456,37 @@ class TestScannerRejectsObviousModelOutputLeak(unittest.TestCase):
             )
             return out
 
-        chain = [
-            (name, _leaking_mock_review if name == "MockReviewStage" else fn)
-            for name, fn in DEFAULT_STAGE_CHAIN
-        ]
-        history = run_fake_execution(_pointer_only_initial_input("eiaa"), chain)
+        docx, client = _request_change_client()
+        with real_lambda._Harness(docx) as h:
+            history = run_fake_execution(
+                _pointer_only_initial_input(), _real_stage_chain(h, client, review_wrapper=_leak)
+            )
 
         with self.assertRaises(SubstanceLeakError) as ctx:
             scan_execution_history_for_substance(history)
-        self.assertIn("MockReviewStage", str(ctx.exception))
+        self.assertIn("ReviewStage", str(ctx.exception))
+
+    def test_the_models_own_verdict_summary_returned_inline_would_be_caught(self):
+        """The one field the review computes that LOOKS like it belongs in the
+        payload: the verdict summary. It is model prose, so it is stored in
+        analysis.json and a stage that returned it inline must trip the scan
+        once it passes the pointer-length ceiling."""
+
+        def _leak(out: dict[str, Any]) -> dict[str, Any]:
+            out["summary"] = (
+                "One issue identified in Section 8 requiring attention before your "
+                "organization can accept this draft; the counterparty removed the "
+                "liability cap and the consequential-damages exclusion entirely."
+            )
+            return out
+
+        docx, client = _request_change_client()
+        with real_lambda._Harness(docx) as h:
+            history = run_fake_execution(
+                _pointer_only_initial_input(), _real_stage_chain(h, client, review_wrapper=_leak)
+            )
+        with self.assertRaises(SubstanceLeakError):
+            scan_execution_history_for_substance(history)
 
 
 if __name__ == "__main__":

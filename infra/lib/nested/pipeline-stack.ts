@@ -7,7 +7,6 @@ import * as kms from 'aws-cdk-lib/aws-kms';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
-import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
 import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
 import * as tasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
 import { Construct } from 'constructs';
@@ -71,8 +70,52 @@ const MAX_RETRIES = 1; // max_retries_per_pass -- one bounded structured-output 
 const PRIMARY_MODEL_ID = 'anthropic.claude-opus-4-8';
 const CRITIC_MODEL_ID = 'anthropic.claude-opus-4-8';
 
-/** Maximum plausible review duration (execution-level timeout backstop). */
-const EXECUTION_TIMEOUT = cdk.Duration.minutes(15);
+/**
+ * Execution-level timeout backstop. It must cover the WHOLE worst-case path,
+ * not just the review: the bounded semaphore wait (SEMAPHORE_WAIT_SECONDS x
+ * MAX_SEMAPHORE_WAIT_ATTEMPTS = 5 min) + the review task (REVIEW_STAGE_TIMEOUT
+ * + 1 min of task slack = 14 min) + the stages after it (redline, persist,
+ * audit, release: seconds, budgeted at 3 min) = 22 min, plus margin -> 25.
+ * An execution that hit a state-machine timeout would end TIMED_OUT with no
+ * Catch, no TransitionToError and no slot release, so a late-starting review
+ * must never be able to. tests/test_pipeline_stack.py Check B asserts this sum
+ * against the synthesized state machine. The semaphore lease (LEASE_SECONDS)
+ * follows this value.
+ */
+const EXECUTION_TIMEOUT = cdk.Duration.minutes(25);
+
+/**
+ * Review-stage Lambda timeout (issue #29). A two-pass review is minutes of
+ * sequential model calls; 13 minutes sits under the Lambda ceiling (15) and
+ * leaves room inside EXECUTION_TIMEOUT (see its budget). The Step Functions
+ * task timeout for the stage is this plus a minute of slack, so the Lambda's
+ * own (clean) timeout is what normally fires first.
+ */
+const REVIEW_STAGE_TIMEOUT = cdk.Duration.minutes(13);
+
+/**
+ * Docker-ignore allowlist for the review-stage image build context (the repo
+ * root): everything is excluded except exactly what
+ * infra/lambda/review_stage/Dockerfile COPYs. Order matters (docker-ignore
+ * semantics: a later `!` re-includes what an earlier pattern excluded).
+ */
+const REVIEW_IMAGE_CONTEXT_EXCLUDE = [
+  '*',
+  '!backend',
+  'backend/*',
+  '!backend/requirements.txt',
+  '!backend/src',
+  '!scripts',
+  '!playbooks',
+  '!model-policy',
+  '!infra',
+  'infra/*',
+  '!infra/lambda',
+  'infra/lambda/*',
+  '!infra/lambda/review_stage',
+  '**/__pycache__',
+  '**/*.pyc',
+];
 
 /** Concurrency cap -- caps simultaneous pipeline executions (issue #59 AC). */
 const MAX_CONCURRENT_EXECUTIONS = 5;
@@ -80,17 +123,19 @@ const MAX_CONCURRENT_EXECUTIONS = 5;
 /**
  * PipelineStack -- Step Functions review pipeline skeleton (issue #59).
  *
- * MOCK-FIRST MVP SCOPE (epic #123): this stack builds the real orchestration
- * plumbing -- state machine, idempotency-adjacent infra, concurrency
- * control, cost ledger, pointer-only payloads, least-privilege pipeline
- * role -- with a MOCK review Lambda standing in for the real
- * extract/retrieve/primary-review/adversarial-review/redline LLM stages.
- * The mock task is the single, explicitly-labeled swap point: when #80-#83
- * land behind the #62 eval gate, only the mock-review task target changes.
+ * This stack builds the real orchestration plumbing -- state machine,
+ * idempotency-adjacent infra, concurrency control, cost ledger, pointer-only
+ * payloads, least-privilege pipeline roles -- around a REAL review stage
+ * (issue #29): a container-image Lambda that runs the same tested chain the
+ * Docker Compose target runs in-process (scripts/review_spine.py::run_review,
+ * driven by backend/src/model_client.py::LiveBedrockModelClient). The earlier
+ * mock review Lambda, which returned a canned decision against a pre-baked
+ * redline, is gone. Extract / retrieve / audit are still pass-through stubs.
  *
- * Stage skeleton (each a stubbed Lambda task in Phase 0):
- *   extract -> retrieve -> primary review (mock) -> adversarial review (mock)
- *   -> redline -> persist -> audit
+ * Stage skeleton:
+ *   extract (stub) -> retrieve (stub) -> mark-running -> review (real: primary
+ *   + adversarial/critic passes, reconcile, redline) -> redline (verifies the
+ *   review stage's output object exists) -> persist -> audit (stub)
  *
  * Every stage:
  *   - has its own timeout (`timeout` on the LambdaInvoke task) and retry
@@ -133,10 +178,13 @@ const MAX_CONCURRENT_EXECUTIONS = 5;
  * mirroring the split-role pattern ARCHITECTURE.md already prescribes for
  * the API (upload / review-start / read-status / download capabilities).
  * bedrock:InvokeModel / Knowledge-Base query permissions are granted ONLY
- * to the review-stage role (`pipelineReviewRole`), which holds no S3 or
- * DynamoDB grants at all — it is the sole grantee of those Bedrock actions
- * anywhere in this infra tree; the API task role (app-stack.ts) explicitly
- * excludes them.
+ * to the review-stage role (`pipelineReviewRole`) — it is the sole grantee of
+ * those Bedrock actions anywhere in this infra tree; the API task role
+ * (app-stack.ts) explicitly excludes them. Since issue #29 that role also
+ * holds exactly the two S3 grants the real review stage needs and no more:
+ * READ on uploads/* (the one kms:Decrypt it holds) and WRITE-ONLY (PutObject +
+ * kms:Encrypt/GenerateDataKey, no kms:Decrypt) on outputs/*, so it still
+ * decrypts a single data class (AC B). It holds no DynamoDB grants.
  *
  * RECONCILED least-privilege invariant (issue #59 Check G x issue #60):
  * pipelineReviewRole's bedrock:InvokeModel grant is scoped to EXACTLY the
@@ -189,21 +237,32 @@ export class PipelineStack extends cdk.NestedStack {
 
     // -----------------------------------------------------------------------
     // pipelineReviewRole -- Bedrock InvokeModel (primary/critic models ONLY)
-    // + Knowledge Base query ONLY. No S3 or DynamoDB grants: this role never
-    // touches a data-class key, so it cannot violate AC B no matter what
-    // Bedrock/KB permissions it holds. This is the ONLY role in the whole
-    // infra tree granted bedrock:InvokeModel scoped to the primary/critic
-    // model ARNs, and the ONLY role granted Knowledge Base query permissions
-    // (issue #59 AC, reconciled with issue #60 -- see the class docstring's
-    // "RECONCILED least-privilege invariant" note).
+    // + Knowledge Base query + the two S3 grants the real review stage
+    // (issue #29) needs: read the upload, write the redline. No DynamoDB
+    // grants (persist owns the reviews-row write).
+    //
+    // AC B (issue #70): no principal may hold kms:Decrypt on more than one
+    // data-class CMK. The review stage is the one stage that must both read
+    // a document and produce a redline, so it is granted uploads READ (the
+    // one Decrypt it holds) and outputs WRITE-ONLY (s3:PutObject +
+    // kms:Encrypt/GenerateDataKey, NO kms:Decrypt and no GetObject) -- it
+    // cannot read anything back out of the outputs bucket.
+    // tests/test_infra_kms_keys.py Check B enforces this on the synthesized
+    // template.
+    //
+    // This is the ONLY role in the whole infra tree granted
+    // bedrock:InvokeModel scoped to the primary/critic model ARNs, and the
+    // ONLY role granted Knowledge Base query permissions (issue #59 AC,
+    // reconciled with issue #60 -- see the class docstring's "RECONCILED
+    // least-privilege invariant" note).
     // -----------------------------------------------------------------------
     this.pipelineReviewRole = new iam.Role(this, 'PipelineReviewRole', {
       roleName: `contract-toaster-pipeline-review-${envName}`,
       description:
-        `ContractToaster review — mock/primary/adversarial review stage role (${envName}). ` +
+        `ContractToaster review — review stage role (${envName}). ` +
         'The ONLY role granted bedrock:InvokeModel scoped to the primary/critic model ARNs ' +
-        'and Knowledge Base query permissions; holds no S3 or DynamoDB grants ' +
-        '(data-class isolation, issue #70 AC B). A separate, disjoint-scoped Bedrock KB ' +
+        'and Knowledge Base query permissions; uploads read + outputs write-only, no DynamoDB ' +
+        '(data-class isolation, issue #70 AC B: decrypts uploads only). A separate, disjoint-scoped Bedrock KB ' +
         'service role (data-stack.ts corpusKnowledgeBaseRole) may hold InvokeModel scoped ' +
         'ONLY to the embedding-model ARN for ingestion (issue #60 reconciliation).',
       assumedBy: lambdaPrincipal,
@@ -233,6 +292,33 @@ export class PipelineStack extends cdk.NestedStack {
         resources: [`arn:aws:bedrock:us-east-1:${cdk.Aws.ACCOUNT_ID}:knowledge-base/*`],
       }),
     );
+    // Issue #29: the real review stage reads the upload and writes the redline
+    // + analysis artifact (see the AC B note above for why this is read vs
+    // write-only).
+    uploadsBucket.grantRead(this.pipelineReviewRole, 'uploads/*');
+    // Outputs WRITE-ONLY, spelled out rather than `outputsBucket.grantPut`:
+    // CDK's grantPut also adds kms:Decrypt on the bucket key (it shares the
+    // write-actions list with ReEncrypt), which would give this role Decrypt
+    // on a SECOND data-class CMK and break AC B. PutObject needs only
+    // GenerateDataKey/Encrypt on the key.
+    this.pipelineReviewRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'OutputsWriteOnly',
+        effect: iam.Effect.ALLOW,
+        actions: ['s3:PutObject'],
+        resources: [outputsBucket.arnForObjects('outputs/*')],
+      }),
+    );
+    // Explicit, non-wildcard KMS actions: the AC B structural check
+    // (tests/test_infra_kms_keys.py) reads any `kms:...*` wildcard as a
+    // possible Decrypt. A single (non-multipart) PutObject with SSE-KMS needs
+    // only GenerateDataKey; the stage's objects are a .docx and two small JSON
+    // documents, well under any multipart threshold.
+    outputsBucket.encryptionKey?.grant(
+      this.pipelineReviewRole,
+      'kms:GenerateDataKey',
+      'kms:Encrypt',
+    );
 
     // -----------------------------------------------------------------------
     // pipelineUploadsRole -- read-only on the uploads bucket (extract stage).
@@ -257,7 +343,6 @@ export class PipelineStack extends cdk.NestedStack {
       assumedBy: lambdaPrincipal,
     });
     outputsBucket.grantReadWrite(this.pipelineOutputsRole, 'outputs/*');
-    outputsBucket.grantRead(this.pipelineOutputsRole, 'mock-fixtures/*');
 
     // -----------------------------------------------------------------------
     // pipelineDynamoDbRole -- read/write on the pipeline's own DynamoDB
@@ -374,16 +459,14 @@ def handler(event, context):
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
 
-    // redline (issue #188): no longer a pass-through stub. In the mock
-    // pipeline this stage materializes the output document by copying the
-    // pre-baked, synthetic eiaa redline fixture (seeded into the outputs
-    // bucket under mock-fixtures/ by the BucketDeployment below) into the
-    // review's own outputs/<review_id>/ prefix, so GET /output has a real
-    // object to serve. The copy touches ONLY the outputs data class
-    // (mock-fixtures/* read + outputs/* write, same bucket + CMK), so it
-    // stays on pipelineOutputsRole -- no privilege change from the stub. The
-    // REAL redline generator (scripts/redline_generate.py) lands with
-    // #80-#83. See infra/lambda/redline/handler.py.
+    // redline (issue #188, reworked by issue #29): the review stage now
+    // writes the real redline to outputs/<review_id>/out.docx itself, so this
+    // stage no longer copies a pre-baked fixture. It is a fail-closed
+    // existence check: it HEADs the key the review stage claims and only then
+    // stamps `output_object_written`, so persist never records a download
+    // affordance for an object that is not there. It touches ONLY the outputs
+    // data class (read + write on outputs/*), so it stays on
+    // pipelineOutputsRole. See infra/lambda/redline/handler.py.
     const redlineFn = new lambda.Function(this, 'RedlineStageFunction', {
       functionName: `contract-toaster-${envName}-redline`,
       runtime: lambda.Runtime.PYTHON_3_12,
@@ -393,24 +476,6 @@ def handler(event, context):
       timeout: cdk.Duration.seconds(30),
       memorySize: 256,
       environment: stageEnv,
-      logRetention: logs.RetentionDays.ONE_MONTH,
-    });
-
-    // Seed the pre-baked, clearly-SYNTHETIC eiaa redline fixture into the
-    // outputs bucket at mock-fixtures/eiaa/pre-baked-redline.docx (the key
-    // the mock review handler points at and the redline stage copies from).
-    // The one-shot generator that produced it was deleted with the retired
-    // standalone writer (issue #631); the committed fixture is unchanged.
-    // prune:false so this deployment only PUTs its
-    // own object and never issues deletes against the outputs bucket (which
-    // carries legal-hold / retention controls); it is scoped to the
-    // mock-fixtures/ prefix only.
-    new s3deploy.BucketDeployment(this, 'MockRedlineFixtureDeployment', {
-      sources: [s3deploy.Source.asset(path.join(__dirname, '../../fixtures/mock-outputs'))],
-      destinationBucket: outputsBucket,
-      destinationKeyPrefix: 'mock-fixtures/',
-      prune: false,
-      retainOnDelete: true,
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
 
@@ -435,28 +500,59 @@ def handler(event, context):
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
 
-    // Mock review Lambda -- the ONE swap-point (issue #59 / epic #123).
-    // Stands in for BOTH the primary review and adversarial (critic) review
-    // stages until the real two-pass pipeline (#80-#83) lands behind #62.
-    // Uses pipelineReviewRole ONLY (bedrock + KB; no S3/DynamoDB grants) --
-    // it does not read the upload or write the output directly; the
-    // separate extract/redline stages own those data-class boundaries.
-    const mockReviewFn = new lambda.Function(this, 'MockReviewStageFunction', {
-      functionName: `contract-toaster-${envName}-mock-review`,
-      runtime: lambda.Runtime.PYTHON_3_12,
-      handler: 'handler.handler',
-      code: lambda.Code.fromAsset(path.join(__dirname, '../../lambda/mock_review')),
+    // Review stage (issue #29) -- the REAL review, replacing the mock review
+    // Lambda. Runs scripts/review_spine.py::run_review (primary pass ->
+    // adversarial/critic pass -> reconcile -> leakage scan -> redline), the
+    // same tested chain the Docker Compose target runs in-process, driven by
+    // LiveBedrockModelClient against the pinned Bedrock models.
+    //
+    // PACKAGING: a container-image Lambda. The chain needs backend/src, a
+    // closure of scripts/ modules, playbooks/, model-policy/ and the
+    // backend's pinned Python dependencies, which do not fit a
+    // self-contained directory asset. The image is built from the REPO ROOT
+    // context with infra/lambda/review_stage/Dockerfile. `cdk synth` only
+    // STAGES the build context (it does not run docker); the image is built
+    // and pushed to the CDK bootstrap ECR repository at `cdk deploy`, which
+    // therefore needs a Docker daemon -- note this image is NOT part of the
+    // cosign-verified CodeBuild promotion path the App Runner backend image
+    // uses (ci-pipeline.yml). The context is an ALLOWLIST (docker-ignore
+    // semantics) so the asset hash -- and so the redeploy trigger -- moves
+    // only when a file the image actually copies moves.
+    //
+    // TIMEOUT / MEMORY: a two-pass review of a long document is minutes of
+    // sequential Opus calls. 13 minutes is under the Lambda ceiling (15); the
+    // execution timeout (25) is sized so the semaphore wait (5) + this task
+    // (13 + 1 slack) + the downstream stages (3) always fit inside it, so a
+    // review that outlives the Lambda fails closed through the Catch to ERROR
+    // rather than TIMING_OUT the whole execution. 2048 MB buys proportionally
+    // more CPU for the docx/OOXML work.
+    //
+    // IAM: pipelineReviewRole -- bedrock:InvokeModel on the exact model ARNs,
+    // uploads read, outputs write-only (see that role's AC B note). Reads no
+    // DynamoDB: no spend settlement here (TODO #240; persist settles at $0).
+    const repoRoot = path.join(__dirname, '../../..');
+    const reviewFn = new lambda.DockerImageFunction(this, 'ReviewStageFunction', {
+      functionName: `contract-toaster-${envName}-review`,
+      code: lambda.DockerImageCode.fromImageAsset(repoRoot, {
+        file: 'infra/lambda/review_stage/Dockerfile',
+        ignoreMode: cdk.IgnoreMode.DOCKER,
+        exclude: REVIEW_IMAGE_CONTEXT_EXCLUDE,
+      }),
       role: this.pipelineReviewRole,
-      // Mock delay is a few seconds; timeout gives headroom without letting
-      // a stuck mock invocation block the concurrency slot for long.
-      timeout: cdk.Duration.seconds(60),
-      memorySize: 256,
+      timeout: REVIEW_STAGE_TIMEOUT,
+      memorySize: 2048,
       environment: {
         ...stageEnv,
-        MOCK_REVIEW_DELAY_SECONDS: '3',
+        // Hardened profile only: the outputs CMK's key policy requires an
+        // encryption context on every write; the handler stamps it (see
+        // infra/lambda/review_stage/handler.py _EncryptionContextS3).
+        ...(outputsBucket.encryptionKey
+          ? { OUTPUTS_KMS_KEY_ID: outputsBucket.encryptionKey.keyArn }
+          : {}),
       },
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
+
 
     // -----------------------------------------------------------------------
     // Concurrency-semaphore acquire/release Lambdas (DynamoDB lock pattern).
@@ -560,9 +656,9 @@ def release(event, context):
 `.trim(),
     );
 
-    // 15s wait x 20 max attempts = 5 minutes of bounded waiting for a slot,
-    // leaving comfortable headroom under EXECUTION_TIMEOUT (15 minutes) for
-    // the actual pipeline stages once a slot is acquired.
+    // 15s wait x 20 max attempts = 5 minutes of bounded waiting for a slot.
+    // EXECUTION_TIMEOUT (25 minutes) is budgeted to cover this wait PLUS the
+    // full review task and the stages after it (see its comment).
     const SEMAPHORE_WAIT_SECONDS = 15;
     const MAX_SEMAPHORE_WAIT_ATTEMPTS = 20;
 
@@ -772,13 +868,21 @@ def handler(event, context):
       taskState: sfn.TaskStateBase,
       stageName: string,
       idSuffix: string,
+      // Issue #29: the review stage makes paid, non-idempotent model calls and
+      // runs for minutes, so it must NOT be re-run by a state-machine retry
+      // (a second attempt would bill the whole review again, and the review
+      // task's own LambdaInvoke default retry is turned off separately via
+      // `retryOnServiceExceptions: false`). Every other stage keeps the retry.
+      options: { retry?: boolean } = {},
     ): sfn.TaskStateBase => {
-      taskState.addRetry({
-        errors: ['States.TaskFailed', 'Lambda.ServiceException'],
-        interval: cdk.Duration.seconds(5),
-        maxAttempts: 2,
-        backoffRate: 2.0,
-      });
+      if (options.retry !== false) {
+        taskState.addRetry({
+          errors: ['States.TaskFailed', 'Lambda.ServiceException'],
+          interval: cdk.Duration.seconds(5),
+          maxAttempts: 2,
+          backoffRate: 2.0,
+        });
+      }
       taskState.addCatch(makeErrorTransition(stageName, idSuffix), {
         errors: ['States.ALL'],
         resultPath: '$.error',
@@ -797,9 +901,8 @@ def handler(event, context):
     // Mark-running (issue #188): transitions the reviews row PENDING ->
     // RUNNING so the poll loop sees RUNNING during the review window (rather
     // than PENDING jumping straight to a terminal state). Placed immediately
-    // before the mock review stage -- after the (instant, pass-through)
-    // extract/retrieve stubs -- so RUNNING is set before the observable
-    // review delay. Deliberately NOT the direct target of the
+    // before the review stage -- after the (instant, pass-through)
+    // extract/retrieve stubs -- so RUNNING is set before the review begins. Deliberately NOT the direct target of the
     // semaphore-acquired Choice branch: issue #190's anti-bypass invariant
     // (tests/test_concurrency_semaphore_190.py) requires that branch to route
     // straight to ExtractStage, and this stage sits inside the chain past it.
@@ -827,16 +930,23 @@ def handler(event, context):
     });
     withStageErrorHandling(retrieveStage, 'retrieve', 'Retrieve');
 
-    const mockReviewStage = new tasks.LambdaInvoke(this, 'MockReviewStage', {
-      lambdaFunction: mockReviewFn,
+    // Issue #29: the real review stage. One task covers BOTH the primary and
+    // the adversarial (critic) pass -- they run inside run_review, as in the
+    // in-process runner. A raised failure is recorded under the `run_review`
+    // stage token (the one the frontend already explains); classified model /
+    // fail-closed outcomes come back as ERROR + reason in the payload instead.
+    const reviewStage = new tasks.LambdaInvoke(this, 'ReviewStage', {
+      lambdaFunction: reviewFn,
       payload: sfn.TaskInput.fromJsonPathAt('$'),
       outputPath: '$.Payload',
-      // Mock stands in for BOTH primary review and adversarial review
-      // (issue #59 AC: "primary review -> adversarial review" stage names
-      // both map to this single mock task in Phase 0).
-      timeout: cdk.Duration.minutes(3),
+      timeout: REVIEW_STAGE_TIMEOUT.plus(cdk.Duration.minutes(1)),
+      // CDK's LambdaInvoke adds its OWN default Retry (MaxAttempts 6 on
+      // Lambda.ServiceException, ClientExecutionTimeoutException, ...) unless
+      // told not to; `withStageErrorHandling`'s `retry: false` only skips ours.
+      // A retry would bill the whole paid review again.
+      retryOnServiceExceptions: false,
     });
-    withStageErrorHandling(mockReviewStage, 'primary_review_mock', 'PrimaryReviewMock');
+    withStageErrorHandling(reviewStage, 'run_review', 'RunReview', { retry: false });
 
     const redlineStage = new tasks.LambdaInvoke(this, 'RedlineStage', {
       lambdaFunction: redlineFn,
@@ -916,18 +1026,18 @@ def handler(event, context):
       .when(sfn.Condition.booleanEquals('$.semaphore_give_up', true), semaphoreSaturatedTransition)
       .otherwise(waitForSemaphoreSlot);
 
-    // Stage skeleton: extract -> retrieve -> mark-running -> primary review
-    // (mock) -> adversarial review (mock, same task) -> redline -> persist ->
+    // Stage skeleton: extract -> retrieve -> mark-running -> review (primary +
+    // adversarial passes, one task) -> redline (verify output) -> persist ->
     // audit. Only reachable once a slot was actually acquired (the Choice's
     // acquired branch routes straight to ExtractStage -- issue #190's
     // anti-bypass invariant), so releaseSlot below is likewise only reachable
     // for an execution that actually holds a slot to release. mark-running
-    // sits just before the mock review stage so the reviews row is RUNNING
-    // for the observable review window.
+    // sits just before the review stage so the reviews row is RUNNING for the
+    // review window.
     extractStage
       .next(retrieveStage)
       .next(markReviewRunning)
-      .next(mockReviewStage)
+      .next(reviewStage)
       .next(redlineStage)
       .next(persistStage)
       .next(auditStage)

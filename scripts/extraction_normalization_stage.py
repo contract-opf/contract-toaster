@@ -103,7 +103,7 @@ This module therefore has two halves:
 
 `run_stage()` is the Step Functions task-shaped entry point, matching the
 POINTER-ONLY PAYLOAD RULE (issue #19) documented in
-`infra/lambda/mock_review/handler.py`: its input event and returned dict
+`infra/lambda/review_stage/handler.py`: its input event and returned dict
 carry `review_id` / `owner_sub` / S3 keys / status / reason only -- never
 document text. Document bytes are read and normalized-output JSON is written
 via two injected callables (`fetch_docx_bytes`, `store_json`) so this stage
@@ -2839,7 +2839,7 @@ def run_stage(
 ) -> dict[str, Any]:
     """
     Step Functions task-shaped entry point. POINTER-ONLY PAYLOAD RULE
-    (issue #19, matching infra/lambda/mock_review/handler.py): `event` and
+    (issue #19, matching infra/lambda/review_stage/handler.py): `event` and
     the returned dict carry `review_id` / `owner_sub` / S3 keys / status /
     reason only -- never document text, so nothing substantive ever passes
     through Step Functions execution history.

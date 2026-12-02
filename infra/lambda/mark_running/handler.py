@@ -1,7 +1,7 @@
 """
 Mark-running stage Lambda — issue #188 (status lifecycle: PENDING -> RUNNING).
 
-The mock pipeline (and the real pipeline behind #80-#83) transitions a review
+The pipeline (mock until issue #29, real since) transitions a review
 through PENDING -> RUNNING -> DONE/ERROR. Submission
 writes PENDING (backend/src/reviews.py::_create_review_row); the shared error
 handler writes ERROR (pipeline-stack.ts TransitionToError); the persist stage
@@ -9,7 +9,7 @@ writes the terminal success state (infra/lambda/persist/handler.py). This
 stage owns the ONE remaining transition: flipping PENDING -> RUNNING once a
 concurrency slot has been acquired and the pipeline has actually started
 doing per-review work, so the UI's poll loop observes RUNNING during the
-(mock: a few seconds; real: minutes) review window instead of jumping
+(minutes, now that the review is real) review window instead of jumping
 straight from PENDING to a terminal state.
 
 Placed right after the semaphore-acquired gate and before the extract stage

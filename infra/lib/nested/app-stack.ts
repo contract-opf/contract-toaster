@@ -33,8 +33,9 @@ export interface AppStackProps extends cdk.NestedStackProps {
    * EXECUTION-HISTORY SUBSTANCE SCAN (issue #166; originally deferred as a
    * #59 acceptance criterion):
    *   A real runtime check -- not just a static source-regex -- executes the
-   *   pipeline's stage chain (the real infra/lambda/mock_review/handler.py,
-   *   plus the other stages' pass-through stub behavior) and asserts, via a
+   *   pipeline's stage chain (the real infra/lambda/review_stage/handler.py
+   *   -- the real review chain over a fake model -- and the real redline
+   *   handler, plus the other stages' pass-through stub behavior) and asserts, via a
    *   GetExecutionHistory-shaped scan of the actual state input/output JSON,
    *   that no state carries document text, prompt text, retrieved-precedent
    *   text, or model output -- only pointers/hashes/enums/short fixed

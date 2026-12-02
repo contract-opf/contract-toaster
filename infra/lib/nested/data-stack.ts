@@ -1219,7 +1219,7 @@ export class DataStack extends cdk.NestedStack {
     // the admin Users UI (GET /api/users) and written by the scheduled sync
     // worker described in ARCHITECTURE.md -> "Periodic SSO/Workspace sync"
     // (cadence <= 1 hour; that worker's own scheduling/Lambda is a follow-on
-    // issue, same mock-first swap-point pattern as infra/lambda/mock_review).
+    // issue).
     //
     // One row today: sync_type = "user_deprovision" —
     //   - last_run_at: epoch-seconds of the last completed sync attempt

@@ -24,8 +24,7 @@ the canonical admission path fixed by #33:
     (ARCHITECTURE.md -> "Audit posture": "User admin-flag changes").
   - `get_sync_status`: read-only surface of the `sync_status` table, written
     by the scheduled Workspace/SSO deprovisioning sync worker (that worker's
-    own scheduling is a follow-on issue — same mock-first swap-point pattern
-    as infra/lambda/mock_review; this module only ever reads the row).
+    own scheduling is a follow-on issue — this module only ever reads the row).
 
 Explicitly NOT built here (see ARCHITECTURE.md -> "Break-glass"): the
 break-glass IAM role and its DynamoDB write path. This module surfaces the

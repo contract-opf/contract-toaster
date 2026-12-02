@@ -87,8 +87,8 @@ a bare `import <name>` binds to, and that is a semantic change whether or not a
 fixture is involved — under the two runners the same source line can import two
 different files.
 
-All six Lambda bundles — `infra/lambda/` `mark_running`, `mock_review`,
-`orphan_reconciler`, `persist`, `purge_worker`, `redline` — contain a module
+All six Lambda bundles — `infra/lambda/` `mark_running`,
+`orphan_reconciler`, `persist`, `purge_worker`, `redline`, `review_stage` — contain a module
 named `handler`. Because the conftest pre-seeds all six under pytest, two
 things follow:
 

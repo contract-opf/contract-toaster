@@ -28,7 +28,8 @@ and no S3 grant). Materializing the output .docx object is the REDLINE
 stage's job (infra/lambda/redline/handler.py, on the outputs-bucket role) --
 persist only records the key the redline stage says it wrote. The full REAL
 persist job (real decision/provenance/critic deltas from the live pipeline)
-is still #80-#83; this handler writes the mock pipeline's terminal result.
+is still #80-#83 (the review stage itself is real since issue #29; this
+handler writes its terminal result).
 
 Self-contained, same as every other infra/lambda/* package (issue #59
 convention -- see infra/lambda/orphan_reconciler/handler.py's own duplicate
@@ -43,20 +44,20 @@ tests/test_spend_reservation_settlement.py cross-checks both copies stay
 numerically identical, so a fix to one that isn't mirrored to the other
 fails CI rather than silently drifting.
 
-Mock-pipeline scope (issue #59 / #62 eval gate): the mock review stage
-(infra/lambda/mock_review/handler.py) makes no real Bedrock calls, so actual
-settled cost is $0 for every mock-pipeline review; the real pipeline
-(#80-#83) will thread the real per-call ledgered cost through the event
-instead of this hardcoded 0.
+Spend scope: the review stage (infra/lambda/review_stage/handler.py, issue
+#29) now makes REAL Bedrock calls, but it holds no DynamoDB access and does not
+report cost, so this handler still settles every review at the hardcoded $0
+below. TODO #240: thread the real per-call ledgered cost (and the Floor-judge
+reservation the in-process runner takes) through, so the daily cap sees real
+spend on the AWS path.
 
 Pass-through: this returns the event unchanged (plus the settlement and
 terminal-state side effects) so the state machine's chain keeps working when
 the real persist stage lands.
 
-Input event shape (from the redline stage, pointer-only; see
-infra/lambda/mock_review/handler.py's output shape docstring -- redline is
-currently also a pass-through stub, so this is the mock_review output
-shape unchanged):
+Input event shape (from the redline stage, pointer-only; the review stage's
+output shape -- see infra/lambda/review_stage/handler.py -- plus
+`output_object_written` once the redline stage has verified the object):
   {
     "review_id": "...",
     "decision": "REQUEST_CHANGE" | null,
@@ -82,8 +83,8 @@ DAILY_SPEND_TABLE = os.environ.get("DAILY_SPEND_TABLE", "")
 REVIEWS_TABLE = os.environ.get("REVIEWS_TABLE", "")
 
 # Decisions that mean "the pipeline finished successfully" -> terminal
-# status DONE. Anything else (mock: no decision for the not-yet-built
-# playbooks / unknown playbook) did not complete, so it is ERROR with its
+# status DONE. Anything else (no decision: an unregistered playbook, a
+# classified model failure, a fail-closed spine result) did not complete, so it is ERROR with its
 # `reason` token -- issue #133: a review never concludes as "manual review
 # required".
 _DONE_DECISIONS = frozenset({"REQUEST_CHANGE", "ACCEPT"})
@@ -134,13 +135,30 @@ PRIMARY_OUTPUT_RATE_USD_PER_MILLION = 27.50
 CRITIC_INPUT_RATE_USD_PER_MILLION = 5.50
 CRITIC_OUTPUT_RATE_USD_PER_MILLION = 27.50
 
-# Mock-pipeline scope (see module docstring): no real model calls happen, so
-# every mock-pipeline review settles at $0 actual spend.
+# Spend scope (see module docstring): this stage is not told what the review
+# stage spent, so every review settles at $0 actual spend. TODO #240.
+# (The constant keeps its historical name; tests cross-check it.)
 MOCK_PIPELINE_ACTUAL_USD_CENTS = 0
 
 
 def _ddb():
     return boto3.resource("dynamodb")
+
+
+def _settled_cents(event: dict[str, Any], reservation_cents: int | None) -> int:
+    """What to settle this review at. FAIL SAFE (issue #29): the review stage
+    makes real Bedrock calls but measures no cost, so a review that made any
+    (`model_calls_made` > 0, a number the stage reports) keeps its WHOLE
+    reservation as the charge -- the daily cap stays an upper bound on spend --
+    instead of being refunded at $0. A review that made none (unknown playbook,
+    bundle mismatch, a stage predating the field) settles at $0. TODO #240:
+    settle actual usage-derived cost and give the Floor judge its reservation."""
+    calls = event.get("model_calls_made")
+    if isinstance(calls, int) and not isinstance(calls, bool) and calls > 0:
+        if reservation_cents is None:
+            return compute_worst_case_reservation_usd_cents()
+        return reservation_cents
+    return MOCK_PIPELINE_ACTUAL_USD_CENTS
 
 
 def compute_worst_case_reservation_usd_cents() -> int:
@@ -235,8 +253,8 @@ def _write_terminal_reviews_state(event: dict[str, Any], dynamodb_resource: Any)
     land the pipeline result onto it.
 
     Terminal status: DONE for a REQUEST_CHANGE/ACCEPT decision; ERROR
-    otherwise (the mock's not-yet-built / unknown-playbook paths, and the
-    real pipeline's fail-closed paths), with the `reason` token carried
+    otherwise (an unregistered playbook, a classified model failure, and the
+    review chain's fail-closed paths), with the `reason` token carried
     verbatim and no decision (issue #133).
 
     A DONE row is additionally stamped `completed_at` (issue #71) -- the
@@ -286,6 +304,14 @@ def _write_terminal_reviews_state(event: dict[str, Any], dynamodb_resource: Any)
         set_clauses.append("completed_at = :completed_at")
         values[":completed_at"] = values[":now"]
     # A decision is only ever a fact about a DONE row (outcome.ts's invariant).
+    if terminal_status == "ERROR":
+        # The moment it failed (issue #472), and -- when the review stage named
+        # one -- the stage it failed in (issue #616 in-process parity).
+        set_clauses.append("failed_at = :now")
+        failing_stage = event.get("failing_stage")
+        if isinstance(failing_stage, str) and failing_stage:
+            set_clauses.append("failing_stage = :failing_stage")
+            values[":failing_stage"] = failing_stage
     if decision is not None and terminal_status == "DONE":
         set_clauses.append("decision = :decision")
         values[":decision"] = decision
@@ -302,7 +328,7 @@ def _write_terminal_reviews_state(event: dict[str, Any], dynamodb_resource: Any)
         set_clauses.append("output_s3_key = :okey")
         values[":okey"] = output_s3_key
     # Fail-closed internal analysis report (real-pipeline extraction path;
-    # the mock pipeline does not produce one).
+    # the review stage does not set this key today).
     if event.get("analysis_report_s3_key"):
         set_clauses.append("has_analysis_report = :has_ar")
         set_clauses.append("analysis_report_reason = :arr")
@@ -368,10 +394,11 @@ def handler(event: dict[str, Any], _context: Any = None) -> dict[str, Any]:
         # recovery path) -- do not double-credit daily_spend.
         return event
 
+    reservation_cents = _stored_reservation_cents(submission)
     settle_spend(
-        MOCK_PIPELINE_ACTUAL_USD_CENTS,
+        _settled_cents(event, reservation_cents),
         dynamodb_resource,
-        reservation_amount_cents=_stored_reservation_cents(submission),
+        reservation_amount_cents=reservation_cents,
     )
 
     submissions_table = dynamodb_resource.Table(REVIEW_SUBMISSIONS_TABLE)

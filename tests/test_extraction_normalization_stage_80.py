@@ -41,7 +41,7 @@ module does not exist or does not implement the documented rule.
      `reason=unnormalizable_input`.
   5. The pipeline-stage entry point's input/output event carries S3
      pointers only -- no document substance -- per the issue #19
-     POINTER-ONLY PAYLOAD RULE (infra/lambda/mock_review/handler.py).
+     POINTER-ONLY PAYLOAD RULE (infra/lambda/review_stage/handler.py).
   6. (Issue #663) `<w:hyperlink>` is a TRANSPARENT, text-bearing paragraph
      child: its runs reach extraction in document order, a pending
      `<w:ins>`/`<w:del>` inside one splits into the original/resulting
