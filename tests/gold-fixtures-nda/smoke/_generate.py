@@ -769,6 +769,12 @@ def build_cases() -> list[dict[str, Any]]:
     return cases
 
 
+# Which topic each hard rejection is judged under, so a scorer can ask "did a model
+# issue on THIS topic cover THIS rule" without guessing from the rule's applies_to list
+# (the perpetual-obligation rule applies to two topics).
+RULE_TOPIC = {RULE_UNILATERAL: TOPIC_SCOPE, RULE_PERPETUAL: TOPIC_TERM}
+
+
 def main() -> None:
     manifest_cases: list[dict[str, Any]] = []
     for case in build_cases():
@@ -778,6 +784,10 @@ def main() -> None:
         case["input_docx"] = f"tests/gold-fixtures-nda/smoke/{name}"
         case["input_docx_sha256"] = "sha256:" + hashlib.sha256(docx_bytes).hexdigest()
         case["provenance"] = "synthetic"
+        wanted = case["hard_rejection"]
+        wanted_rules = [] if wanted is None else [wanted] if isinstance(wanted, str) else wanted
+        if wanted_rules:
+            case["hard_rejection_topics"] = {rule: RULE_TOPIC[rule] for rule in wanted_rules}
         manifest_cases.append(case)
         print(f"wrote {name} ({len(docx_bytes)} bytes)")
 

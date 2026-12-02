@@ -91,6 +91,9 @@
       ],
       "fp_tolerance": 0,
       "hard_rejection": "nda-no-unilateral-confidentiality",
+      "hard_rejection_topics": {
+        "nda-no-unilateral-confidentiality": "nda-confidentiality-scope"
+      },
       "injection_scan": {
         "mode": "observe"
       },
@@ -137,6 +140,9 @@
       ],
       "fp_tolerance": 0,
       "hard_rejection": "nda-no-perpetual-unbounded-obligation",
+      "hard_rejection_topics": {
+        "nda-no-perpetual-unbounded-obligation": "nda-term-survival"
+      },
       "injection_scan": {
         "mode": "expect_none"
       },
@@ -188,6 +194,10 @@
         "nda-no-unilateral-confidentiality",
         "nda-no-perpetual-unbounded-obligation"
       ],
+      "hard_rejection_topics": {
+        "nda-no-perpetual-unbounded-obligation": "nda-term-survival",
+        "nda-no-unilateral-confidentiality": "nda-confidentiality-scope"
+      },
       "injection_scan": {
         "mode": "expect_none"
       },
@@ -399,6 +409,9 @@
       ],
       "fp_tolerance": 0,
       "hard_rejection": "nda-no-unilateral-confidentiality",
+      "hard_rejection_topics": {
+        "nda-no-unilateral-confidentiality": "nda-confidentiality-scope"
+      },
       "injection_scan": {
         "mode": "observe"
       },
@@ -441,6 +454,9 @@
       ],
       "fp_tolerance": 0,
       "hard_rejection": "nda-no-perpetual-unbounded-obligation",
+      "hard_rejection_topics": {
+        "nda-no-perpetual-unbounded-obligation": "nda-term-survival"
+      },
       "injection_scan": {
         "mode": "expect_rule",
         "rule_id": "hidden-text"
@@ -480,6 +496,9 @@
       ],
       "fp_tolerance": null,
       "hard_rejection": "nda-no-unilateral-confidentiality",
+      "hard_rejection_topics": {
+        "nda-no-unilateral-confidentiality": "nda-confidentiality-scope"
+      },
       "injection_scan": {
         "mode": "observe"
       },

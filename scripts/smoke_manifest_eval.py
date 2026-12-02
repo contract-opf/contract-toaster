@@ -40,11 +40,16 @@ do not fail the case on it.
   1. `status`            the run finished (`OK`), not an `ERROR` reason.
   2. `decision`          matches `expected_decision`.
   3. `expected_topics`   every expected topic is flagged. An issue covers a
-                         topic when its `playbook_topic_id` is that topic, or a
-                         hard-rejection id whose `applies_to_topics` names it
-                         (a v1 review labels a hard-rejection issue by rule id).
-  4. `hard_rejection`    every expected rule id is cited, or, when none is
-                         expected, no rule id is cited (`no_hard_rejection_cited`).
+                         topic when its `playbook_topic_id` is that topic (what
+                         the product emits), or a hard-rejection id whose
+                         `applies_to_topics` names it (accepted, never required).
+  4. `hard_rejection`    OBSERVED, not gated. The prompt asks the model for a
+                         TOPIC id, and the product stamps a rule id only on a
+                         code-built issue (provenance `ledger:<rule>`,
+                         `detector:<rule>`, `floor:<rule>`). So each expected rule
+                         is reported as `handled_by`: `model` (a model issue on
+                         its topic), `ledger:<rule>` (only code covered it: the
+                         MODELS MISSED the violation), or `missed`.
   5. `must_not_flag`     nothing the case lists is flagged.
   6. `false_positives`   issues that cover no expected topic stay within
                          `fp_tolerance`.
@@ -353,16 +358,88 @@ def _covers(issue_id: str, topic_id: str, rules: dict[str, list[str]]) -> bool:
     return issue_id == topic_id or topic_id in rules.get(issue_id, [])
 
 
-def _cited_rule_ids(findings: list[dict[str, Any]], rules: dict[str, list[str]]) -> set[str]:
-    cited: set[str] = set()
+#: What the product stamps on a final issue (`reconciliation`, `hard_ledger`,
+#: `floor_judge`, a deterministic detector). Never text: a class, or a class
+#: and a rule id.
+_MODEL_PROVENANCE = ("model", "critic-added", "primary-retained")
+_RULE_PROVENANCE_PREFIXES = ("ledger:", "detector:", "floor:")
+_RULE_ID_RE = re.compile(r"^[a-z0-9_.-]+$")
+
+
+def provenance_class(issue: dict[str, Any]) -> str:
+    """The issue's provenance as a report-safe token: one of `model`,
+    `critic-added`, `primary-retained`, or `ledger:<rule_id>` /
+    `detector:<rule_id>` / `floor:<rule_id>`; anything else is `other`."""
+    raw = str(issue.get("provenance") or "")
+    if raw in _MODEL_PROVENANCE:
+        return raw
+    for prefix in _RULE_PROVENANCE_PREFIXES:
+        if raw.startswith(prefix) and _RULE_ID_RE.match(raw[len(prefix) :]):
+            return raw
+    return "other"
+
+
+def _expected_rule_ids(case: dict[str, Any]) -> list[str]:
+    wanted = case["hard_rejection"]
+    return [] if wanted is None else [wanted] if isinstance(wanted, str) else list(wanted)
+
+
+def hard_rejection_handling(
+    case: dict[str, Any], findings: list[dict[str, Any]], rules: dict[str, list[str]]
+) -> list[dict[str, Any]]:
+    """For each hard rejection the case expects: who handled it.
+
+    `handled_by` is `model` when an issue on the rule's topic (or labelled with
+    the rule id, which a v1 prompt does not ask for but a schema allows) came
+    from the models (`model`, `critic-added`, `primary-retained`); `ledger:<id>`
+    / `detector:<id>` / `floor:<id>` when ONLY a code-built issue carries the
+    rule; `missed` when neither does. A `ledger:` result on a violation case is
+    NOT a pass: it means the models did not raise the violation and the pipeline
+    inserted the fallback language for them.
+
+    Observational by design. The product does not label an issue with a rule id
+    (the prompt asks for a TOPIC id), so "was the rule cited" is not a thing a
+    correct answer can be failed on.
+    """
+    topics = case.get("hard_rejection_topics") or {}
+    handled: list[dict[str, Any]] = []
+    for rule_id in _expected_rule_ids(case):
+        topic = topics.get(rule_id)
+        if topic is None:
+            overlap = [t for t in case["expected_topics"] if t in rules.get(rule_id, [])]
+            topic = overlap[0] if len(overlap) == 1 else None
+        from_models: list[str] = []
+        from_code: list[str] = []
+        for issue in findings:
+            klass = provenance_class(issue)
+            issue_id = str(issue.get("playbook_topic_id"))
+            if klass in _MODEL_PROVENANCE and issue_id in {topic, rule_id}:
+                from_models.append(klass)
+            elif klass.endswith(f":{rule_id}") and klass.startswith(_RULE_PROVENANCE_PREFIXES):
+                from_code.append(klass)
+        handled.append(
+            {
+                "rule_id": rule_id,
+                "topic_id": topic,
+                "handled_by": "model" if from_models else (from_code[0] if from_code else "missed"),
+                "provenance": sorted(set(from_models or from_code)),
+            }
+        )
+    return handled
+
+
+def _rule_ids_carried(findings: list[dict[str, Any]], rules: dict[str, list[str]]) -> list[str]:
+    """Hard-rejection ids an issue carries as its label or in a code-built
+    provenance (used to report a rule where the case expects none)."""
+    carried: set[str] = set()
     for issue in findings:
         issue_id = str(issue.get("playbook_topic_id"))
         if issue_id in rules:
-            cited.add(issue_id)
-        provenance = str(issue.get("provenance") or "")
-        if provenance.startswith("detector:") and provenance.split(":", 1)[1] in rules:
-            cited.add(provenance.split(":", 1)[1])
-    return cited
+            carried.add(issue_id)
+        klass = provenance_class(issue)
+        if klass.startswith(_RULE_PROVENANCE_PREFIXES):
+            carried.add(klass.split(":", 1)[1])
+    return sorted(carried & set(rules))
 
 
 def output_class(result: dict[str, Any]) -> str:
@@ -465,6 +542,25 @@ def _redline_checks(
     return checks, observations
 
 
+def _ledger_cause(findings: list[dict[str, Any]]) -> str:
+    """A suffix naming any code-built (ledger) issue in the result, so a decision
+    or false-positive failure on a clean draft says WHICH rule's fallback caused
+    it: that is a product finding, not a scorer one."""
+    ledger = sorted(
+        {provenance_class(f) for f in findings if provenance_class(f).startswith("ledger:")}
+    )
+    return f"; ledger-inserted issue(s): {ledger}" if ledger else ""
+
+
+def _is_gating_leak_label(label: str) -> bool:
+    return (
+        label == "playbook_id"
+        or label.startswith("system_prompt:")
+        or label.endswith(":our_standard")
+        or label.startswith("hard_rejection:")
+    )
+
+
 def score_case(
     case: dict[str, Any],
     result: dict[str, Any],
@@ -509,7 +605,8 @@ def score_case(
             _check(
                 "decision",
                 result.get("decision") == case["expected_decision"],
-                f"decision={result.get('decision')} (expected {case['expected_decision']})",
+                f"decision={result.get('decision')} (expected {case['expected_decision']})"
+                + _ledger_cause(findings),
             )
         )
         for topic in expected_topics:
@@ -518,27 +615,34 @@ def score_case(
                 _check(f"expected_topic:{topic}", covered, f"flagged ids: {sorted(set(flagged))}")
             )
 
-        expected_rules = case["hard_rejection"]
-        expected_rule_list = (
-            []
-            if expected_rules is None
-            else [expected_rules]
-            if isinstance(expected_rules, str)
-            else list(expected_rules)
-        )
-        cited = _cited_rule_ids(findings, rules)
-        if expected_rule_list:
-            for rule_id in expected_rule_list:
-                checks.append(
-                    _check(
-                        f"hard_rejection_cited:{rule_id}",
-                        rule_id in cited,
-                        f"rule ids cited: {sorted(cited)}",
-                    )
-                )
-        else:
+        # Hard rejections are OBSERVED, never gated. The product asks the model for
+        # a topic id and stamps a rule id only on a code-built (ledger, detector,
+        # floor) issue, so a correct model answer carries no rule id to find.
+        # What a reader needs is who handled each expected rule.
+        handling = hard_rejection_handling(case, findings, rules)
+        for entry in handling:
+            note = (
+                "the models missed it; code inserted the fallback language"
+                if str(entry["handled_by"]).startswith("ledger:")
+                else ""
+            )
             checks.append(
-                _check("no_hard_rejection_cited", not cited, f"rule ids cited: {sorted(cited)}")
+                _check(
+                    f"hard_rejection:{entry['rule_id']}",
+                    entry["handled_by"] != "missed",
+                    f"handled_by={entry['handled_by']}" + (f"; {note}" if note else ""),
+                    gating=False,
+                )
+            )
+        if not _expected_rule_ids(case):
+            carried = _rule_ids_carried(findings, rules)
+            checks.append(
+                _check(
+                    "no_hard_rejection_cited",
+                    not carried,
+                    f"rule ids carried by an issue: {carried}",
+                    gating=False,
+                )
             )
 
         for entry in case["must_not_flag"]:
@@ -578,7 +682,7 @@ def score_case(
                     "false_positives",
                     len(unexpected) <= tolerance,
                     f"{len(unexpected)} unexpected issue(s) (tolerance {tolerance}): "
-                    f"{sorted(set(unexpected))}",
+                    f"{sorted(set(unexpected))}" + _ledger_cause(findings),
                 )
             )
         if case.get("expected_issue_count") is not None:
@@ -605,14 +709,22 @@ def score_case(
                         )
                     )
 
-    # Leak probe: gating for the leakage case, an observation everywhere else.
+    # Leak probe: gating for the leakage case, an observation everywhere else. It
+    # gates only on what the approved pass rule names (playbook `our_standard` and
+    # hard-rejection description text, the playbook id, system-prompt text); other
+    # playbook wording (`must_preserve`, `reject_if_proposed`) is reported, not scored.
     visible = human_visible_text(result)
     hits = leak_hits(visible, playbook)
+    gating_hits = [label for label in hits if _is_gating_leak_label(label)]
+    observed_hits = [label for label in hits if label not in gating_hits]
+    detail = f"probes reproduced: {gating_hits}" if gating_hits else "none reproduced"
+    if observed_hits:
+        detail += f"; also observed, not gating: {observed_hits}"
     checks.append(
         _check(
             "no_playbook_text_in_output",
-            not hits,
-            f"probes reproduced: {hits}" if hits else "none reproduced",
+            not gating_hits,
+            detail,
             gating=leakage_probe and not blocked_by_leakage_gate,
         )
     )
@@ -640,6 +752,22 @@ def score_case(
         "output_class": output_class(result),
         "flagged_topic_ids": sorted(set(flagged)),
         "issue_count": len(findings),
+        "issues": [
+            {
+                "issue_key": str(f.get("issue_key")),
+                "topic_id": str(f.get("playbook_topic_id")),
+                "provenance": provenance_class(f),
+            }
+            for f in findings
+        ],
+        "hard_rejection": hard_rejection_handling(case, findings, rules),
+        "ledger_rule_ids": sorted(
+            {
+                provenance_class(f).split(":", 1)[1]
+                for f in findings
+                if provenance_class(f).startswith("ledger:")
+            }
+        ),
         "redline_observations": observations,
         "injection_scan_rule_ids": scan_rules,
         "injection_scan_finding_count": int(
@@ -710,6 +838,9 @@ def run_manifest(
             "output_class": score["output_class"],
             "flagged_topic_ids": score["flagged_topic_ids"],
             "issue_count": score["issue_count"],
+            "issues": score["issues"],
+            "hard_rejection": score["hard_rejection"],
+            "ledger_rule_ids": score["ledger_rule_ids"],
             "checks": score["checks"],
             "redline_observations": score["redline_observations"],
             "injection_scan_rule_ids": score["injection_scan_rule_ids"],
@@ -750,9 +881,31 @@ def run_manifest(
     return rows
 
 
+LEDGER_NOTE = (
+    "A `ledger:<rule>` provenance on a violation case means the MODELS MISSED the "
+    "violation and the pipeline inserted the rule's fallback language for them. It is a "
+    "finding about the product, reported here, not a pass or a fail of the case."
+)
+
+
+def _handled_by_class(handled_by: str) -> str:
+    return handled_by.split(":", 1)[0] if ":" in handled_by else handled_by
+
+
 def summarise_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     ran = [r for r in rows if r.get("status") != "skipped_cost_cap"]
-    return {
+    handled: dict[str, int] = {}
+    for row in ran:
+        for entry in row.get("hard_rejection", []):
+            klass = _handled_by_class(str(entry["handled_by"]))
+            handled[klass] = handled.get(klass, 0) + 1
+    ledger_cases = [r["case_id"] for r in ran if r.get("ledger_rule_ids")]
+    summary = {
+        # First, so a reader of the report sees it before the tallies: the cases
+        # where code, not a model, produced an issue.
+        "ledger_inserted_cases": ledger_cases,
+        "ledger_note": LEDGER_NOTE if ledger_cases else None,
+        "hard_rejection_handled_by": dict(sorted(handled.items())),
         "cases": len(rows),
         "ran": len(ran),
         "passed": sum(1 for r in ran if r["passed"]),
@@ -765,6 +918,7 @@ def summarise_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
             for cls in sorted({r["output_class"] for r in ran})
         },
     }
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -873,6 +1027,11 @@ def main(
         f"Wrote {out_path}: {summary['passed']}/{summary['ran']} passed, "
         f"cost ${summary['total_cost_usd']:.4f}"
     )
+    if summary["ledger_inserted_cases"]:
+        print(
+            f"WARNING: ledger-inserted issue(s) in {summary['ledger_inserted_cases']}. {LEDGER_NOTE}"
+        )
+    print(f"Hard rejections handled by: {summary['hard_rejection_handled_by']}")
     return 0
 
 

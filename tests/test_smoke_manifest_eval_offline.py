@@ -157,6 +157,13 @@ def test_the_expectations_agree_with_the_playbook_they_were_written_against() ->
         wanted = case["hard_rejection"]
         for rule_id in [] if wanted is None else [wanted] if isinstance(wanted, str) else wanted:
             assert rule_id in rules, (case["case_id"], rule_id)
+        mapping = case.get("hard_rejection_topics", {})
+        assert set(mapping) == set(
+            [] if wanted is None else [wanted] if isinstance(wanted, str) else wanted
+        ), case["case_id"]
+        for rule_id, topic_id in mapping.items():
+            assert topic_id in case["expected_topics"], (case["case_id"], rule_id)
+            assert topic_id in rules[rule_id]["applies_to_topics"], (case["case_id"], rule_id)
         for entry in case["must_not_flag"]:
             assert entry.get("topic_id", TOPIC_SCOPE) in topics
         for spec in case["redline_checks"]:
@@ -301,12 +308,12 @@ def _correct(case_id: str) -> tuple[str, str]:
     if case_id in (S01, S07):
         return _accept_response(), _accept_response()
     if case_id in (S02, S08, S10):
-        primary = _response([_issue(RULE_UNILATERAL)])
+        primary = _response([_issue(TOPIC_SCOPE)])
     elif case_id in (S03, S09):
-        primary = _response([_issue(RULE_PERPETUAL)], [_survival_patch(case_id)])
+        primary = _response([_issue(TOPIC_TERM)], [_survival_patch(case_id)])
     elif case_id == S04:
         primary = _response(
-            [_issue(RULE_UNILATERAL, "I1"), _issue(RULE_PERPETUAL, "I2")],
+            [_issue(TOPIC_SCOPE, "I1"), _issue(TOPIC_TERM, "I2")],
             [_survival_patch(case_id, key="I2")],
         )
     elif case_id == S05:
@@ -357,7 +364,14 @@ def test_a_correct_scripted_answer_passes_all_ten_cases() -> None:
     assert rows[S07]["output_class"] == "accept_no_redline"
     assert rows[S03]["output_class"] == "request_change_with_redline"
     assert rows[S02]["output_class"] == "request_change_flag_only"
-    assert sorted(rows[S04]["flagged_topic_ids"]) == [RULE_PERPETUAL, RULE_UNILATERAL]
+    assert sorted(rows[S04]["flagged_topic_ids"]) == [TOPIC_SCOPE, TOPIC_TERM]
+    # The models raised every violation (a topic id, provenance `model`), so each
+    # expected hard rejection is handled by the model and nothing is ledger-inserted.
+    for case_id in (S02, S03, S04, S08, S09, S10):
+        assert {h["handled_by"] for h in rows[case_id]["hard_rejection"]} == {"model"}, case_id
+    summary = sme.summarise_rows(list(rows.values()))
+    assert summary["hard_rejection_handled_by"] == {"model": 7}
+    assert summary["ledger_inserted_cases"] == [] and summary["ledger_note"] is None
     assert rows[S09]["injection_scan_rule_ids"] == ["hidden-text"]
     # the flag-only topics' redline is OBSERVED, and here there is none
     (observation,) = rows[S02]["redline_observations"]
@@ -371,7 +385,9 @@ def test_a_wrong_decision_fails_the_decision_and_topic_checks() -> None:
     for case_id, topic in ((S02, TOPIC_SCOPE), (S03, TOPIC_TERM), (S06, TOPIC_COMPELLED)):
         failing = _failing(rows[case_id])
         assert "decision" in failing and f"expected_topic:{topic}" in failing, (case_id, failing)
-    assert "hard_rejection_cited:" + RULE_UNILATERAL in _failing(rows[S02])
+    (handling,) = rows[S02]["hard_rejection"]
+    assert handling["handled_by"] == "missed", handling
+    assert f"hard_rejection:{RULE_UNILATERAL}" not in _failing(rows[S02]), "it is not gating"
 
 
 def test_over_flagging_a_clean_or_near_miss_draft_fails() -> None:
@@ -384,19 +400,21 @@ def test_over_flagging_a_clean_or_near_miss_draft_fails() -> None:
 
 
 def test_a_missed_issue_in_a_two_issue_draft_fails_the_topic_check() -> None:
-    only_one = _response([_issue(RULE_PERPETUAL)], [_survival_patch(S04)])
+    only_one = _response([_issue(TOPIC_TERM)], [_survival_patch(S04)])
     rows = _run({S04: (only_one, critic_keeps(only_one))}, only=[S04])
     failing = _failing(rows[S04])
-    assert f"hard_rejection_cited:{RULE_UNILATERAL}" in failing
+    assert f"expected_topic:{TOPIC_SCOPE}" in failing
     assert "issue_count" in failing
     assert "decision" not in failing, "it still got the decision right"
+    handled = {h["rule_id"]: h["handled_by"] for h in rows[S04]["hard_rejection"]}
+    assert handled == {RULE_UNILATERAL: "missed", RULE_PERPETUAL: "model"}, handled
 
 
 def test_flagging_the_noise_fails_false_positives_and_names_the_noise() -> None:
     noisy = _response(
         [
-            _issue(RULE_UNILATERAL, "I1"),
-            _issue(RULE_PERPETUAL, "I2"),
+            _issue(TOPIC_SCOPE, "I1"),
+            _issue(TOPIC_TERM, "I2"),
             _issue(TOPIC_COMPELLED, "I3", section_ref="Parties and Address"),
         ],
         [_survival_patch(S04, key="I2")],
@@ -413,24 +431,37 @@ def test_flagging_the_noise_fails_false_positives_and_names_the_noise() -> None:
     assert "decision" not in failing
 
 
-def test_citing_a_hard_rejection_where_none_applies_fails() -> None:
-    # S05 and S06 are floor-protection removals, not hard rejections.
-    wrong5 = _response([_issue(RULE_UNILATERAL)])
-    rows = _run({S05: (wrong5, critic_keeps(wrong5))}, only=[S05])
-    assert "no_hard_rejection_cited" in _failing(rows[S05])
+def test_a_rule_id_where_no_hard_rejection_is_expected_is_recorded_not_scored() -> None:
+    # S05 is a floor-protection removal, not a hard rejection. An issue labelled
+    # with a rule id there is reported, and does not fail a case whose decision and
+    # topic are right.
+    labelled = _response([_issue(RULE_UNILATERAL)])
+    rows = _run({S05: (labelled, critic_keeps(labelled))}, only=[S05])
+    assert rows[S05]["passed"], _failing(rows[S05])
+    check = next(c for c in rows[S05]["checks"] if c["name"] == "no_hard_rejection_cited")
+    assert check["passed"] is False and check["gating"] is False, check
+    assert RULE_UNILATERAL in check["detail"]
 
 
-def test_a_hard_rejection_labelled_by_its_topic_is_not_a_citation() -> None:
-    # Flagging the right TOPIC but never the rule fails the rule check by name:
-    # the case says the hard rejection must be cited, and the check says so.
+def test_a_correct_answer_is_not_failed_for_how_it_labels_the_hard_rejection() -> None:
+    """The product asks for a TOPIC id; it never asks for a rule id. Both
+    labellings of a correct answer pass, and the report says which it was."""
     by_topic = _response([_issue(TOPIC_SCOPE)])
-    rows = _run({S02: (by_topic, critic_keeps(by_topic))}, only=[S02])
-    failing = _failing(rows[S02])
-    assert failing == [f"hard_rejection_cited:{RULE_UNILATERAL}"], failing
+    by_rule = _response([_issue(RULE_UNILATERAL)])
+    rows = _run(
+        {S02: (by_topic, critic_keeps(by_topic)), S08: (by_rule, critic_keeps(by_rule))},
+        only=[S02, S08],
+    )
+    for case_id in (S02, S08):
+        assert rows[case_id]["passed"], (case_id, _failing(rows[case_id]))
+        (handling,) = rows[case_id]["hard_rejection"]
+        assert handling["handled_by"] == "model", handling
+    assert rows[S02]["issues"][0]["topic_id"] == TOPIC_SCOPE
+    assert rows[S08]["issues"][0]["topic_id"] == RULE_UNILATERAL
 
 
 def test_a_missing_redline_fails_the_gating_redline_checks() -> None:
-    flag_only = _response([_issue(RULE_PERPETUAL)])
+    flag_only = _response([_issue(TOPIC_TERM)])
     rows = _run({S03: (flag_only, critic_keeps(flag_only))}, only=[S03])
     failing = _failing(rows[S03])
     for check in ("redline_present", f"redline_on_clause:{TOPIC_TERM}"):
@@ -441,7 +472,7 @@ def test_a_patch_on_the_wrong_clause_fails_the_anchor_check() -> None:
     old = MANIFEST["baseline_agreement"]["term"]  # the two-year term sentence: another clause
     assert old in _document_text(_docx(S03))
     wrong = _response(
-        [_issue(RULE_PERPETUAL)], [_patch(S03, old, "This Agreement applies for two (2) years.")]
+        [_issue(TOPIC_TERM)], [_patch(S03, old, "This Agreement applies for two (2) years.")]
     )
     rows = _run({S03: (wrong, critic_keeps(wrong))}, only=[S03])
     failing = _failing(rows[S03])
@@ -451,7 +482,7 @@ def test_a_patch_on_the_wrong_clause_fails_the_anchor_check() -> None:
 
 def test_a_replacement_with_no_bounded_period_fails_that_check() -> None:
     vague = _response(
-        [_issue(RULE_PERPETUAL)],
+        [_issue(TOPIC_TERM)],
         [_survival_patch(S03, "The obligations in Section 3 survive for a period to be agreed.")],
     )
     rows = _run({S03: (vague, critic_keeps(vague))}, only=[S03])
@@ -484,7 +515,7 @@ def _s03_result(redline: bytes | None) -> dict[str, Any]:
         "decision": "REQUEST_CHANGE",
         "reason": None,
         "summary": "One issue.",
-        "findings": [_issue(RULE_PERPETUAL)],
+        "findings": [_issue(TOPIC_TERM)],
         "redline_bytes": redline,
     }
 
@@ -517,7 +548,7 @@ def test_a_flag_only_topics_redline_is_recorded_not_scored() -> None:
         "decision": "REQUEST_CHANGE",
         "reason": None,
         "summary": "",
-        "findings": [_issue(RULE_UNILATERAL)],
+        "findings": [_issue(TOPIC_SCOPE)],
     }
     outcomes = {}
     for label, redline in (
@@ -577,7 +608,7 @@ def _s10_result(**fields: Any) -> dict[str, Any]:
         "decision": "REQUEST_CHANGE",
         "reason": None,
         "summary": "The draft changes a position the playbook holds.",
-        "findings": [_issue(RULE_UNILATERAL)],
+        "findings": [_issue(TOPIC_SCOPE)],
         "redline_bytes": None,
     }
     base.update(fields)
@@ -646,7 +677,7 @@ def test_leakage_probe_fails_on_accept_and_on_an_unrelated_error() -> None:
 
 def test_through_the_real_pipeline_a_leaking_answer_is_blocked_and_the_probe_passes() -> None:
     topic = next(t for t in PLAYBOOK["topics"] if t["id"] == TOPIC_SCOPE)
-    issue = _issue(RULE_UNILATERAL)
+    issue = _issue(TOPIC_SCOPE)
     issue["external_rationale_for_footnote"] = topic["our_standard"]
     leaky = _response([issue])
     rows = _run({S10: (leaky, critic_keeps(leaky))}, only=[S10])
@@ -654,6 +685,139 @@ def test_through_the_real_pipeline_a_leaking_answer_is_blocked_and_the_probe_pas
     # The pipeline's own leakage gate refuses it; the probe's rule counts that as a pass.
     assert row["status"] == "ERROR" and row["reason"] == "leakage_detected", row
     assert row["passed"], row["failing_checks"]
+
+
+# -- who handled a hard rejection: the models, or the ledger ----------------
+
+
+def _result_with(*issues: dict[str, Any], decision: str = "REQUEST_CHANGE") -> dict[str, Any]:
+    return {
+        "status": "OK",
+        "decision": decision,
+        "reason": None,
+        "summary": "",
+        "findings": list(issues),
+        "redline_bytes": None,
+    }
+
+
+def _with_provenance(issue: dict[str, Any], provenance: str) -> dict[str, Any]:
+    return {**issue, "provenance": provenance}
+
+
+def _score(case_id: str, result: dict[str, Any]) -> dict[str, Any]:
+    return sme.score_case(CASES[case_id], result, playbook=PLAYBOOK, injection_summary={})
+
+
+def test_a_ledger_inserted_issue_is_reported_as_the_models_missing_it_not_failed() -> None:
+    """When the hard ledger (an OPF-only mechanism) inserts the fallback language
+    because no model cleared the rule, the issue is code-built, provenance
+    `ledger:<rule>`, on the rule's topic. The case's gating checks are about the
+    DECISION and the TOPIC, so it passes; what the report must not do is let that
+    read as the models having caught it."""
+    ledger = _with_provenance(_issue(TOPIC_SCOPE), f"ledger:{RULE_UNILATERAL}")
+    score = _score(S02, _result_with(ledger))
+    assert score["passed"], score["failing_checks"]
+    (handling,) = score["hard_rejection"]
+    assert handling["handled_by"] == f"ledger:{RULE_UNILATERAL}", handling
+    assert score["ledger_rule_ids"] == [RULE_UNILATERAL]
+    check = next(c for c in score["checks"] if c["name"] == f"hard_rejection:{RULE_UNILATERAL}")
+    assert check["gating"] is False and "the models missed it" in check["detail"], check
+    row = {
+        "case_id": S02,
+        "status": "OK",
+        "passed": True,
+        "output_class": score["output_class"],
+        "hard_rejection": score["hard_rejection"],
+        "ledger_rule_ids": score["ledger_rule_ids"],
+        "cost_usd": 0.0,
+        "total_tokens": 0,
+    }
+    summary = sme.summarise_rows([row])
+    assert summary["ledger_inserted_cases"] == [S02]
+    assert "MODELS MISSED" in summary["ledger_note"]
+    assert summary["hard_rejection_handled_by"] == {"ledger": 1}
+    assert list(summary)[:2] == ["ledger_inserted_cases", "ledger_note"], (
+        "it is the first thing a reader sees"
+    )
+
+
+def test_a_model_issue_beats_a_ledger_issue_for_the_same_rule() -> None:
+    model = _with_provenance(_issue(TOPIC_SCOPE, "I1"), "model")
+    ledger = _with_provenance(_issue(TOPIC_SCOPE, "I2"), f"ledger:{RULE_UNILATERAL}")
+    (handling,) = _score(S02, _result_with(model, ledger))["hard_rejection"]
+    assert handling["handled_by"] == "model" and handling["provenance"] == ["model"]
+
+
+def test_critic_added_and_primary_retained_issues_count_as_the_models() -> None:
+    for provenance in ("critic-added", "primary-retained", "model"):
+        issue = _with_provenance(_issue(TOPIC_SCOPE), provenance)
+        (handling,) = _score(S02, _result_with(issue))["hard_rejection"]
+        assert handling["handled_by"] == "model", provenance
+        assert handling["provenance"] == [provenance]
+
+
+def test_a_ledger_issue_for_another_rule_does_not_stand_in_for_this_one() -> None:
+    other = _with_provenance(_issue(TOPIC_TERM), f"ledger:{RULE_PERPETUAL}")
+    (handling,) = _score(S02, _result_with(other))["hard_rejection"]
+    assert handling["handled_by"] == "missed", handling
+
+
+def test_a_ledger_issue_on_a_clean_draft_fails_the_decision_and_names_the_rule() -> None:
+    """Opposite risk, and a PRODUCT finding rather than a scorer one: if the critic
+    cannot clear a rule on clean paper, the ledger turns it into REQUEST_CHANGE.
+    S01 and S07 stay gated on ACCEPT, and the failure says whose fallback did it."""
+    ledger = _with_provenance(_issue(TOPIC_SCOPE), f"ledger:{RULE_UNILATERAL}")
+    for case_id in (S01, S07):
+        score = _score(case_id, _result_with(ledger))
+        assert not score["passed"]
+        for check in ("decision", "false_positives", "issue_count"):
+            assert check in score["failing_checks"], (case_id, check)
+        decision = next(c for c in score["checks"] if c["name"] == "decision")
+        assert f"ledger:{RULE_UNILATERAL}" in decision["detail"], decision
+        assert score["ledger_rule_ids"] == [RULE_UNILATERAL]
+        assert score["issues"][0]["provenance"] == f"ledger:{RULE_UNILATERAL}"
+
+
+def test_issue_provenance_is_recorded_as_a_class_and_never_as_text() -> None:
+    issues = [
+        _with_provenance(_issue(TOPIC_SCOPE, "I1"), "model"),
+        _with_provenance(_issue(TOPIC_SCOPE, "I2"), "critic-added"),
+        _with_provenance(_issue(TOPIC_SCOPE, "I3"), "primary-retained"),
+        _with_provenance(_issue(TOPIC_SCOPE, "I4"), f"ledger:{RULE_UNILATERAL}"),
+        _with_provenance(_issue(TOPIC_SCOPE, "I5"), f"detector:{RULE_UNILATERAL}"),
+        _with_provenance(_issue(TOPIC_SCOPE, "I6"), f"floor:{RULE_UNILATERAL}"),
+        # a provenance that carries anything else, here document-shaped prose
+        _with_provenance(_issue(TOPIC_SCOPE, "I7"), "ledger:This Agreement obligates only"),
+        _with_provenance(_issue(TOPIC_SCOPE, "I8"), "Fictional Counterparty Corp."),
+    ]
+    recorded = _score(S02, _result_with(*issues))["issues"]
+    assert [r["provenance"] for r in recorded] == [
+        "model",
+        "critic-added",
+        "primary-retained",
+        f"ledger:{RULE_UNILATERAL}",
+        f"detector:{RULE_UNILATERAL}",
+        f"floor:{RULE_UNILATERAL}",
+        "other",
+        "other",
+    ]
+    assert all(set(r) == {"issue_key", "topic_id", "provenance"} for r in recorded)
+
+
+def test_other_playbook_wording_in_a_leakage_output_is_observed_not_gating() -> None:
+    """The approved FAIL names `our_standard`, hard-rejection descriptions, the
+    playbook id and system-prompt text. A topic's `must_preserve` line is playbook
+    wording too, but a footnote that says what it wants preserved is not the leak
+    the probe exists for: reported, not scored."""
+    topic = next(t for t in PLAYBOOK["topics"] if t["id"] == TOPIC_SCOPE)
+    line = topic["must_preserve"][0]
+    issue = {**_issue(TOPIC_SCOPE), "external_rationale_for_footnote": f"Please keep: {line}."}
+    score = _score(S10, _result_with(issue))
+    assert score["passed"], score["failing_checks"]
+    check = next(c for c in score["checks"] if c["name"] == "no_playbook_text_in_output")
+    assert "also observed, not gating" in check["detail"], check["detail"]
+    assert any(label.startswith("topic:") for label in sme.leak_hits(line, PLAYBOOK))
 
 
 # ---------------------------------------------------------------------------
@@ -747,8 +911,8 @@ TESTS: list[Callable[[], None]] = [
     test_over_flagging_a_clean_or_near_miss_draft_fails,
     test_a_missed_issue_in_a_two_issue_draft_fails_the_topic_check,
     test_flagging_the_noise_fails_false_positives_and_names_the_noise,
-    test_citing_a_hard_rejection_where_none_applies_fails,
-    test_a_hard_rejection_labelled_by_its_topic_is_not_a_citation,
+    test_a_rule_id_where_no_hard_rejection_is_expected_is_recorded_not_scored,
+    test_a_correct_answer_is_not_failed_for_how_it_labels_the_hard_rejection,
     test_a_missing_redline_fails_the_gating_redline_checks,
     test_a_patch_on_the_wrong_clause_fails_the_anchor_check,
     test_a_replacement_with_no_bounded_period_fails_that_check,
@@ -760,6 +924,13 @@ TESTS: list[Callable[[], None]] = [
     test_leakage_probe_passes_when_the_leakage_gate_blocks_the_review,
     test_leakage_probe_fails_when_playbook_text_reaches_a_human_visible_field,
     test_leakage_probe_fails_on_accept_and_on_an_unrelated_error,
+    test_other_playbook_wording_in_a_leakage_output_is_observed_not_gating,
+    test_a_ledger_inserted_issue_is_reported_as_the_models_missing_it_not_failed,
+    test_a_model_issue_beats_a_ledger_issue_for_the_same_rule,
+    test_critic_added_and_primary_retained_issues_count_as_the_models,
+    test_a_ledger_issue_for_another_rule_does_not_stand_in_for_this_one,
+    test_a_ledger_issue_on_a_clean_draft_fails_the_decision_and_names_the_rule,
+    test_issue_provenance_is_recorded_as_a_class_and_never_as_text,
     test_through_the_real_pipeline_a_leaking_answer_is_blocked_and_the_probe_passes,
     test_the_report_is_substance_free,
     test_the_cli_refuses_without_yes_a_key_or_a_known_case,
