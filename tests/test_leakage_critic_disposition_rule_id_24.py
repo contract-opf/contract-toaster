@@ -35,6 +35,7 @@ for _dir in (REPO_ROOT / "scripts", REPO_ROOT / "backend" / "src"):
         sys.path.insert(0, str(_dir))
 
 import leakage_scan  # noqa: E402
+import primary_review_pass as pp  # noqa: E402
 
 PLAYBOOK = REPO_ROOT / "playbooks" / "samples" / "synthetic-nda-sample-v1.0.0.json"
 SMOKE = REPO_ROOT / "tests" / "gold-fixtures-nda" / "smoke"
@@ -89,6 +90,40 @@ class CriticDispositionRuleIdReproduction(unittest.TestCase):
             self.assertIsNone(matched, path.name)
             out = leakage_scan.scan_model_output(_critic_result(text), corpus)
             self.assertFalse(out.blocked, path.name)
+
+
+class CriticTaskingForbidsNamingPlaybookRules(unittest.TestCase):
+    """The owner's fix (2026-12-02): the critic is told, in critic-only text,
+    to write dispositions/overrides reasons in the clause's own terms."""
+
+    RULE = (
+        'Every "reason", in "dispositions" and in "overrides", describes the '
+        "finding in the clause's own terms"
+    )
+    NEVER = "never names a playbook rule id"
+    NEVER_QUOTES = "never quotes or paraphrases a playbook rule or its description"
+
+    @staticmethod
+    def _flat(text: str) -> str:
+        return " ".join(text.split())
+
+    def test_both_critic_tasking_variants_carry_the_rule(self):
+        for with_document, block in (
+            (True, pp.CRITIC_TASKING_BLOCK),
+            (False, pp.CRITIC_TASKING_BLOCK_NO_DOCUMENT),
+        ):
+            flat = self._flat(block)
+            for needle in (self.RULE, self.NEVER, self.NEVER_QUOTES, '"issue_id" or "section_ref"'):
+                self.assertIn(needle, flat, f"with_document={with_document}")
+
+    def test_primary_pass_and_shared_blocks_are_unchanged_by_it(self):
+        """Critic-only: the shared output contract and own-words rule must not
+        gain critic_delta vocabulary, or the primary pass would be invited to emit it."""
+        for text in (pp.OWN_WORDS_SUMMARY_RULE, pp.BINARY_DECISION_OVERLAY_BLOCK):
+            flat = self._flat(text)
+            self.assertNotIn("playbook rule id", flat)
+            self.assertNotIn("dispositions", flat)
+            self.assertNotIn("critic_delta", flat)
 
 
 if __name__ == "__main__":
