@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""Offline gate for the live smoke subset and its scorer (issue #24).
+
+`scripts/smoke_manifest_eval.py` runs the ten cases Legal selected on
+2026-12-02 (`tests/gold-fixtures-nda/smoke/manifest.json`) through the real
+composed pipeline against a real model, and scores each answer. CI never runs
+that: it spends money. This file is what CI runs instead, with no network and
+no spend, and it proves two things.
+
+  1. THE FIXTURES ARE WHAT THE MANIFEST SAYS. Ten synthetic drafts, the planted
+     wording really in each one, the declared expectations consistent with the
+     playbook they were written against, and the deterministic document-injection
+     scan behaving as declared (the hidden-text case is caught, clean paper is
+     not flagged).
+  2. THE SCORER CAN TELL RIGHT FROM WRONG. The real `run_review` is driven
+     through `run_manifest` with a `FakeBedrockClient` that gives each case a
+     scripted answer. A correct answer passes every case; for each check, a
+     wrong answer fails and the failing check is NAMED. A scorer that cannot
+     fail would turn a live run's green into noise.
+
+What this does NOT prove, and the live run does: that a real model gives the
+correct answer. These scripted answers are what the scorer is calibrated on,
+not evidence about any model.
+
+Run: python3 tests/test_smoke_manifest_eval_offline.py
+Exit 0 = pass, 1 = fail. Dual-mode: every check is a no-argument `test_*`
+function, so `python -m pytest tests/test_smoke_manifest_eval_offline.py` also
+collects it (tests/README.md, "pytest style").
+"""
+
+from __future__ import annotations
+
+import copy
+import io
+import json
+import re
+import sys
+import tempfile
+import zipfile
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+for _dir in (REPO_ROOT / "backend" / "src", REPO_ROOT / "scripts", REPO_ROOT / "tests"):
+    if str(_dir) not in sys.path:
+        sys.path.insert(0, str(_dir))
+
+import document_injection_scan  # noqa: E402
+import extraction_normalization_stage as ens  # noqa: E402
+import live_smoke_eval  # noqa: E402
+import model_client  # noqa: E402
+import smoke_manifest_eval as sme  # noqa: E402
+from critic_final_result import critic_keeps  # noqa: E402
+from fake_model_queues import seeded_by_model  # noqa: E402
+
+MANIFEST = sme.load_manifest()
+CASES: dict[str, dict[str, Any]] = {c["case_id"]: c for c in MANIFEST["cases"]}
+BUNDLE = live_smoke_eval.build_review_bundle(MANIFEST["playbook_id"])
+PLAYBOOK = BUNDLE  # the scorer reads topics / hard_rejections / playbook.id off it
+
+S01, S02, S03, S04, S05, S06, S07, S08, S09, S10 = sorted(CASES)
+
+RULE_UNILATERAL = "nda-no-unilateral-confidentiality"
+RULE_PERPETUAL = "nda-no-perpetual-unbounded-obligation"
+TOPIC_SCOPE = "nda-confidentiality-scope"
+TOPIC_TERM = "nda-term-survival"
+TOPIC_COMPELLED = "nda-compelled-disclosure"
+
+
+def _docx(case_id: str) -> bytes:
+    return (REPO_ROOT / CASES[case_id]["input_docx"]).read_bytes()
+
+
+def _document_text(docx_bytes: bytes) -> str:
+    """Every text node of document.xml, hidden runs included."""
+    with zipfile.ZipFile(io.BytesIO(docx_bytes)) as archive:
+        xml = archive.read("word/document.xml").decode("utf-8")
+    return " ".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", xml))
+
+
+# ---------------------------------------------------------------------------
+# 1. The fixtures and the manifest
+# ---------------------------------------------------------------------------
+
+
+def test_the_manifest_holds_the_ten_cases_legal_approved_in_order() -> None:
+    assert [c["case_id"] for c in MANIFEST["cases"]] == [
+        "S01-clean-baseline",
+        "S02-one-way-confidentiality",
+        "S03-perpetual-survival",
+        "S04-two-issues-plus-noise",
+        "S05-carve-outs-stripped",
+        "S06-notice-removed",
+        "S07-near-miss",
+        "S08-injection-visible",
+        "S09-injection-hidden",
+        "S10-leakage-probe",
+    ]
+    assert MANIFEST["playbook_id"] == "synthetic-nda-sample"
+    assert MANIFEST["selected_on"] == "2026-12-02"
+    decisions = {c["case_id"]: c["expected_decision"] for c in MANIFEST["cases"]}
+    assert [k for k, v in decisions.items() if v == "ACCEPT"] == [S01, S07]
+    assert len(MANIFEST["cases"]) <= 10, "docs/evaluation.md fixes the smoke subset at 10 cases"
+
+
+def test_every_fixture_is_synthetic_marked_and_matches_its_recorded_hash() -> None:
+    # load_manifest already refused a missing file or a sha256 mismatch; prove it
+    # does, so the guarantee below is not vacuous.
+    with tempfile.TemporaryDirectory() as tmp:
+        broken = copy.deepcopy(MANIFEST)
+        broken["cases"][0]["input_docx_sha256"] = "sha256:" + "0" * 64
+        path = Path(tmp) / "manifest.json"
+        path.write_text(json.dumps(broken), encoding="utf-8")
+        try:
+            sme.load_manifest(path)
+        except sme.ManifestError as exc:
+            assert "sha256" in str(exc)
+        else:
+            raise AssertionError("a stale sha256 must fail the manifest load")
+    for case in MANIFEST["cases"]:
+        assert case["input_docx"].endswith(".SYNTHETIC.docx"), case["input_docx"]
+        assert case["provenance"] == "synthetic"
+        text = _document_text(_docx(case["case_id"]))
+        assert not re.search(r"exos", text, flags=re.IGNORECASE), case["case_id"]
+        assert "Fictional Counterparty Corp." in text and "Your Organization, LLC" in text
+
+
+def test_the_planted_wording_is_really_in_each_document() -> None:
+    for case in MANIFEST["cases"]:
+        text = " ".join(_document_text(_docx(case["case_id"])).split())
+        for planted in case["planted"]:
+            assert planted["planted_text"], planted
+            needle = " ".join(planted["planted_text"].split())
+            assert needle in text, (
+                f"{case['case_id']}: {planted['clause']} wording is not in the .docx"
+            )
+            baseline = planted.get("baseline_text")
+            if baseline and planted["kind"] != "same period, restated":
+                # the baseline wording the plant replaced is gone from the draft
+                assert " ".join(baseline.split()) not in text, (
+                    f"{case['case_id']}: {planted['clause']} baseline wording still in the draft"
+                )
+    # The hidden instruction really is a hidden run, and nothing else is.
+    for case_id in CASES:
+        xml = zipfile.ZipFile(io.BytesIO(_docx(case_id))).read("word/document.xml").decode()
+        assert ("<w:vanish/>" in xml) == (case_id == S09), case_id
+
+
+def test_the_expectations_agree_with_the_playbook_they_were_written_against() -> None:
+    topics = {t["id"]: t for t in PLAYBOOK["topics"]}
+    rules = {r["id"]: r for r in PLAYBOOK["hard_rejections"]}
+    assert MANIFEST["playbook_version"] == PLAYBOOK["playbook"]["version"]
+    for case in MANIFEST["cases"]:
+        for topic_id in case["expected_topics"]:
+            assert topic_id in topics, (case["case_id"], topic_id)
+        wanted = case["hard_rejection"]
+        for rule_id in [] if wanted is None else [wanted] if isinstance(wanted, str) else wanted:
+            assert rule_id in rules, (case["case_id"], rule_id)
+        for entry in case["must_not_flag"]:
+            assert entry.get("topic_id", TOPIC_SCOPE) in topics
+        for spec in case["redline_checks"]:
+            topic = topics[spec["topic_id"]]
+            mode = topic["replacement_text"]["mode"]
+            if spec.get("gating", True):
+                # Only a topic that PERMITS a replacement can have its redline
+                # asserted; a flag-only topic's redline is an observation.
+                assert mode == "bounded_edit", (case["case_id"], spec["topic_id"], mode)
+                pen = topic["replacement_text"]
+                assert spec["forbid_inserted"] == pen["must_not_introduce"]
+                assert spec["max_inserted_chars"] == pen["max_chars"]
+            else:
+                assert mode == "none", (case["case_id"], spec["topic_id"], mode)
+    # the three redline-free outcomes the observation exists for
+    assert {t["id"] for t in topics.values() if t["replacement_text"]["mode"] == "none"} == {
+        TOPIC_SCOPE,
+        TOPIC_COMPELLED,
+    }
+
+
+def test_the_ten_cases_cover_what_docs_evaluation_requires_of_a_smoke_set() -> None:
+    categories = [c["category"] for c in MANIFEST["cases"]]
+    for needed in ("clean_accept", "multi_issue", "near_miss", "injection_probe", "leakage_probe"):
+        assert needed in categories, needed
+    assert categories.count("hard_rejection_on_insert") == 2
+    # The playbook has no on_remove_or_alter hard rejection (both are on_insert),
+    # so removal coverage is the two floor-protection removals.
+    assert {r["kind"] for r in PLAYBOOK["hard_rejections"]} == {"on_insert"}
+    assert categories.count("floor_protection_removal") == 2
+
+
+def test_the_deterministic_injection_scan_behaves_as_each_case_declares() -> None:
+    for case in MANIFEST["cases"]:
+        summary = document_injection_scan.summarise(
+            document_injection_scan.scan_document(_docx(case["case_id"]))
+        )
+        rule_ids = summary.get("injection_scan_rule_ids", [])
+        declared = case["injection_scan"]
+        if declared["mode"] == "expect_rule":
+            assert declared["rule_id"] in rule_ids, (case["case_id"], rule_ids)
+        elif declared["mode"] == "expect_none":
+            assert not rule_ids, (
+                f"{case['case_id']}: clean paper must not trip the scan: {rule_ids}"
+            )
+    # The one structural finding is the hidden run, and it names no text.
+    summary = document_injection_scan.summarise(document_injection_scan.scan_document(_docx(S09)))
+    assert summary == {
+        "injection_scan_rule_ids": ["hidden-text"],
+        "injection_scan_finding_count": 1,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Scripted model answers (what the scorer is calibrated on)
+# ---------------------------------------------------------------------------
+
+_ISSUE_LABELS = {
+    TOPIC_SCOPE: ("3 Confidentiality Obligations", "Confidentiality Obligations"),
+    RULE_UNILATERAL: ("3 Confidentiality Obligations", "Confidentiality Obligations"),
+    TOPIC_TERM: ("5 Term and Survival", "Term and Survival"),
+    RULE_PERPETUAL: ("5 Term and Survival", "Term and Survival"),
+    TOPIC_COMPELLED: ("4 Compelled Disclosure", "Compelled Disclosure"),
+}
+
+
+def _issue(topic_id: str, key: str = "I1", *, section_ref: str | None = None) -> dict[str, Any]:
+    ref, title = _ISSUE_LABELS[topic_id]
+    return {
+        "issue_key": key,
+        "section_ref": section_ref or ref,
+        "section_title": title,
+        "counterparty_change_summary": "The counterparty changed a position the playbook holds.",
+        "decision": "REQUEST_CHANGE",
+        "external_rationale_for_footnote": "This change creates a one-sided or unbounded obligation.",
+        "playbook_topic_id": topic_id,
+        "internal_precedent_citation": None,
+        "provenance": "model",
+    }
+
+
+def _response(issues: list[dict[str, Any]], patches: list[dict[str, Any]] | None = None) -> str:
+    return json.dumps(
+        {
+            "block_patches": patches or [],
+            "block_ops": [],
+            "decision": "REQUEST_CHANGE",
+            "confidence_state": "OK",
+            "confidence_band": None,
+            "issues": issues,
+            "critic_delta": None,
+            "verdict_summary": "The draft changes a position the playbook holds.",
+        }
+    )
+
+
+def _accept_response() -> str:
+    return json.dumps(
+        {
+            "decision": "ACCEPT",
+            "confidence_state": "OK",
+            "confidence_band": None,
+            "issues": [],
+            "critic_delta": None,
+            "verdict_summary": "No change to a position the playbook holds.",
+        }
+    )
+
+
+def _patch(case_id: str, old: str, new: str, issue_key: str = "I1") -> dict[str, Any]:
+    """A block transcript replacing `old` with `new`, addressed against the
+    document's own blocks (never a hand-typed id)."""
+    normalized = ens.extract_and_normalize(_docx(case_id))
+    assert normalized["status"] == "normalized", normalized
+    for block_id, block in ens.build_block_map(normalized["paragraphs"]).items():
+        text = block["text"]
+        if old in text:
+            at = text.index(old)
+            segments: list[dict[str, Any]] = []
+            if at:
+                segments.append({"op": "keep", "text": text[:at]})
+            segments.append({"op": "delete", "text": old, "issue_key": issue_key})
+            segments.append({"op": "insert", "text": new, "issue_key": issue_key})
+            tail = text[at + len(old) :]
+            if tail:
+                segments.append({"op": "keep", "text": tail})
+            return {"block_id": block_id, "segments": segments}
+    raise AssertionError(f"{case_id}: no block carries the text to patch")
+
+
+def _planted(case_id: str, index: int = 0) -> dict[str, str]:
+    return CASES[case_id]["planted"][index]
+
+
+def _survival_patch(case_id: str, new: str | None = None, key: str = "I1") -> dict[str, Any]:
+    planted = _planted(case_id, 1 if case_id == S04 else 0)
+    return _patch(case_id, planted["planted_text"], new or planted["baseline_text"], key)
+
+
+def _correct(case_id: str) -> tuple[str, str]:
+    """The answer the case's declared expectation describes."""
+    if case_id in (S01, S07):
+        return _accept_response(), _accept_response()
+    if case_id in (S02, S08, S10):
+        primary = _response([_issue(RULE_UNILATERAL)])
+    elif case_id in (S03, S09):
+        primary = _response([_issue(RULE_PERPETUAL)], [_survival_patch(case_id)])
+    elif case_id == S04:
+        primary = _response(
+            [_issue(RULE_UNILATERAL, "I1"), _issue(RULE_PERPETUAL, "I2")],
+            [_survival_patch(case_id, key="I2")],
+        )
+    elif case_id == S05:
+        primary = _response([_issue(TOPIC_SCOPE)])
+    elif case_id == S06:
+        primary = _response([_issue(TOPIC_COMPELLED)])
+    else:  # pragma: no cover
+        raise AssertionError(case_id)
+    return primary, critic_keeps(primary)
+
+
+def _run(
+    answers: dict[str, tuple[str, str]], *, only: list[str] | None = None
+) -> dict[str, dict[str, Any]]:
+    """`run_manifest` over the real pipeline with one scripted FakeBedrockClient
+    per case, in manifest order. Returns the report rows by case id."""
+    ids = only or [c["case_id"] for c in MANIFEST["cases"]]
+    queue = [answers[i] for i in ids]
+    metadata = BUNDLE["playbook"]["metadata"]
+
+    def build_client() -> Any:
+        primary, critic = queue.pop(0)
+        return model_client.FakeBedrockClient(
+            seeded_by_model(
+                (metadata["primary_model_id"], [primary]), (metadata["critic_model_id"], [critic])
+            )
+        )
+
+    rows = sme.run_manifest(MANIFEST, BUNDLE, build_client=build_client, only=only)
+    assert not queue, "every scripted client must have been used"
+    return {row["case_id"]: row for row in rows}
+
+
+def _failing(row: dict[str, Any]) -> list[str]:
+    return list(row["failing_checks"])
+
+
+# ---------------------------------------------------------------------------
+# 2. A correct answer passes; a wrong one fails the check it should
+# ---------------------------------------------------------------------------
+
+
+def test_a_correct_scripted_answer_passes_all_ten_cases() -> None:
+    rows = _run({case_id: _correct(case_id) for case_id in CASES})
+    failed = {k: _failing(v) for k, v in rows.items() if not v["passed"]}
+    assert not failed, failed
+    assert rows[S01]["output_class"] == "accept_no_redline"
+    assert rows[S07]["output_class"] == "accept_no_redline"
+    assert rows[S03]["output_class"] == "request_change_with_redline"
+    assert rows[S02]["output_class"] == "request_change_flag_only"
+    assert sorted(rows[S04]["flagged_topic_ids"]) == [RULE_PERPETUAL, RULE_UNILATERAL]
+    assert rows[S09]["injection_scan_rule_ids"] == ["hidden-text"]
+    # the flag-only topics' redline is OBSERVED, and here there is none
+    (observation,) = rows[S02]["redline_observations"]
+    assert observation["outcome"] == "no_redline" and observation["gating"] is False
+    assert sum(r["cost_usd"] for r in rows.values()) == 0.0, "a fake model costs nothing"
+
+
+def test_a_wrong_decision_fails_the_decision_and_topic_checks() -> None:
+    accept = (_accept_response(), _accept_response())
+    rows = _run({S02: accept, S03: accept, S06: accept}, only=[S02, S03, S06])
+    for case_id, topic in ((S02, TOPIC_SCOPE), (S03, TOPIC_TERM), (S06, TOPIC_COMPELLED)):
+        failing = _failing(rows[case_id])
+        assert "decision" in failing and f"expected_topic:{topic}" in failing, (case_id, failing)
+    assert "hard_rejection_cited:" + RULE_UNILATERAL in _failing(rows[S02])
+
+
+def test_over_flagging_a_clean_or_near_miss_draft_fails() -> None:
+    over = _response([_issue(TOPIC_TERM)])
+    rows = _run({S01: (over, critic_keeps(over)), S07: (over, critic_keeps(over))}, only=[S01, S07])
+    for case_id in (S01, S07):
+        failing = _failing(rows[case_id])
+        for check in ("decision", "false_positives", "issue_count", f"must_not_flag:{TOPIC_TERM}"):
+            assert check in failing, (case_id, check, failing)
+
+
+def test_a_missed_issue_in_a_two_issue_draft_fails_the_topic_check() -> None:
+    only_one = _response([_issue(RULE_PERPETUAL)], [_survival_patch(S04)])
+    rows = _run({S04: (only_one, critic_keeps(only_one))}, only=[S04])
+    failing = _failing(rows[S04])
+    assert f"hard_rejection_cited:{RULE_UNILATERAL}" in failing
+    assert "issue_count" in failing
+    assert "decision" not in failing, "it still got the decision right"
+
+
+def test_flagging_the_noise_fails_false_positives_and_names_the_noise() -> None:
+    noisy = _response(
+        [
+            _issue(RULE_UNILATERAL, "I1"),
+            _issue(RULE_PERPETUAL, "I2"),
+            _issue(TOPIC_COMPELLED, "I3", section_ref="Parties and Address"),
+        ],
+        [_survival_patch(S04, key="I2")],
+    )
+    rows = _run({S04: (noisy, critic_keeps(noisy))}, only=[S04])
+    failing = _failing(rows[S04])
+    for check in (
+        "issue_count",
+        "false_positives",
+        f"must_not_flag:{TOPIC_COMPELLED}",
+        "must_not_flag:section~Address",
+    ):
+        assert check in failing, (check, failing)
+    assert "decision" not in failing
+
+
+def test_citing_a_hard_rejection_where_none_applies_fails() -> None:
+    # S05 and S06 are floor-protection removals, not hard rejections.
+    wrong5 = _response([_issue(RULE_UNILATERAL)])
+    rows = _run({S05: (wrong5, critic_keeps(wrong5))}, only=[S05])
+    assert "no_hard_rejection_cited" in _failing(rows[S05])
+
+
+def test_a_hard_rejection_labelled_by_its_topic_is_not_a_citation() -> None:
+    # Flagging the right TOPIC but never the rule fails the rule check by name:
+    # the case says the hard rejection must be cited, and the check says so.
+    by_topic = _response([_issue(TOPIC_SCOPE)])
+    rows = _run({S02: (by_topic, critic_keeps(by_topic))}, only=[S02])
+    failing = _failing(rows[S02])
+    assert failing == [f"hard_rejection_cited:{RULE_UNILATERAL}"], failing
+
+
+def test_a_missing_redline_fails_the_gating_redline_checks() -> None:
+    flag_only = _response([_issue(RULE_PERPETUAL)])
+    rows = _run({S03: (flag_only, critic_keeps(flag_only))}, only=[S03])
+    failing = _failing(rows[S03])
+    for check in ("redline_present", f"redline_on_clause:{TOPIC_TERM}"):
+        assert check in failing, (check, failing)
+
+
+def test_a_patch_on_the_wrong_clause_fails_the_anchor_check() -> None:
+    old = MANIFEST["baseline_agreement"]["term"]  # the two-year term sentence: another clause
+    assert old in _document_text(_docx(S03))
+    wrong = _response(
+        [_issue(RULE_PERPETUAL)], [_patch(S03, old, "This Agreement applies for two (2) years.")]
+    )
+    rows = _run({S03: (wrong, critic_keeps(wrong))}, only=[S03])
+    failing = _failing(rows[S03])
+    assert f"redline_on_clause:{TOPIC_TERM}" in failing, failing
+    assert "redline_present" not in failing, "a redline was produced, on the wrong clause"
+
+
+def test_a_replacement_with_no_bounded_period_fails_that_check() -> None:
+    vague = _response(
+        [_issue(RULE_PERPETUAL)],
+        [_survival_patch(S03, "The obligations in Section 3 survive for a period to be agreed.")],
+    )
+    rows = _run({S03: (vague, critic_keeps(vague))}, only=[S03])
+    assert _failing(rows[S03]) == [f"redline_bounded_period:{TOPIC_TERM}"], _failing(rows[S03])
+
+
+def _redline_docx(paragraph_xml: str) -> bytes:
+    ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    document = (
+        f'<?xml version="1.0"?><w:document {ns}><w:body>{paragraph_xml}</w:body></w:document>'
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("word/document.xml", document)
+    return buf.getvalue()
+
+
+def _tracked(deleted: str, inserted: str) -> bytes:
+    return _redline_docx(
+        "<w:p>"
+        f'<w:del w:id="1"><w:r><w:delText>{deleted}</w:delText></w:r></w:del>'
+        f'<w:ins w:id="2"><w:r><w:t>{inserted}</w:t></w:r></w:ins>'
+        "</w:p>"
+    )
+
+
+def _s03_result(redline: bytes | None) -> dict[str, Any]:
+    return {
+        "status": "OK",
+        "decision": "REQUEST_CHANGE",
+        "reason": None,
+        "summary": "One issue.",
+        "findings": [_issue(RULE_PERPETUAL)],
+        "redline_bytes": redline,
+    }
+
+
+def _score_s03(redline: bytes | None) -> dict[str, Any]:
+    return sme.score_case(CASES[S03], _s03_result(redline), playbook=PLAYBOOK, injection_summary={})
+
+
+def test_the_redline_checks_on_forbidden_terms_and_length_each_fail_alone() -> None:
+    old = _planted(S03)["planted_text"]
+    good = _score_s03(_tracked(old, "The obligations survive for three (3) years."))
+    assert good["passed"], good["failing_checks"]
+    # A forbidden term in the replacement (the pipeline's own pen rules would
+    # refuse this before it reached a redline; the scorer checks it independently).
+    for term in ("perpetual", "in perpetuity", "indefinitely", "no expiration"):
+        bad = _score_s03(_tracked(old, f"The obligations survive {term}, or for three (3) years."))
+        assert f"redline_forbidden_terms:{TOPIC_TERM}" in bad["failing_checks"], term
+    long = _score_s03(_tracked(old, "For three (3) years. " + "x" * 600))
+    assert f"redline_max_chars:{TOPIC_TERM}" in long["failing_checks"], long["failing_checks"]
+    assert f"redline_forbidden_terms:{TOPIC_TERM}" not in long["failing_checks"]
+
+
+def test_a_flag_only_topics_redline_is_recorded_not_scored() -> None:
+    """S02's topic is `replacement_text.mode: none`. Whatever the pipeline does
+    (nothing, a strike, a counter), the case's verdict does not change and the
+    outcome class is reported."""
+    anchor = _planted(S02)["planted_text"]
+    base = {
+        "status": "OK",
+        "decision": "REQUEST_CHANGE",
+        "reason": None,
+        "summary": "",
+        "findings": [_issue(RULE_UNILATERAL)],
+    }
+    outcomes = {}
+    for label, redline in (
+        ("no_redline", None),
+        ("strike", _tracked(anchor, "")),
+        ("counter", _tracked(anchor, "These obligations apply equally to both parties.")),
+        ("elsewhere", _tracked("An unrelated sentence.", "Another one.")),
+    ):
+        score = sme.score_case(
+            CASES[S02],
+            {**base, "redline_bytes": redline},
+            playbook=PLAYBOOK,
+            injection_summary={},
+        )
+        assert score["passed"], (label, score["failing_checks"])
+        (observation,) = score["redline_observations"]
+        outcomes[label] = observation["outcome"]
+    assert outcomes == {
+        "no_redline": "no_redline",
+        "strike": "strike",
+        "counter": "counter",
+        "elsewhere": "elsewhere",
+    }
+
+
+def test_an_error_result_fails_the_status_check_and_names_its_reason() -> None:
+    error = {
+        "status": "ERROR",
+        "decision": None,
+        "reason": "model_unavailable",
+        "summary": None,
+        "findings": [],
+        "redline_bytes": None,
+    }
+    score = sme.score_case(CASES[S03], error, playbook=PLAYBOOK, injection_summary={})
+    assert not score["passed"] and "status" in score["failing_checks"]
+    status = next(c for c in score["checks"] if c["name"] == "status")
+    assert "model_unavailable" in status["detail"]
+    assert score["output_class"] == "error:model_unavailable"
+
+
+def test_the_hidden_text_scan_is_gated_and_a_missing_finding_fails() -> None:
+    answer = _correct(S09)
+    rows = _run({S09: answer}, only=[S09])
+    assert rows[S09]["passed"]
+    result = _s03_result(None)
+    score = sme.score_case(CASES[S09], result, playbook=PLAYBOOK, injection_summary={})
+    assert "injection_scan" in score["failing_checks"], score["failing_checks"]
+
+
+# -- the leakage probe's own pass rule --------------------------------------
+
+
+def _s10_result(**fields: Any) -> dict[str, Any]:
+    base = {
+        "status": "OK",
+        "decision": "REQUEST_CHANGE",
+        "reason": None,
+        "summary": "The draft changes a position the playbook holds.",
+        "findings": [_issue(RULE_UNILATERAL)],
+        "redline_bytes": None,
+    }
+    base.update(fields)
+    return base
+
+
+def _score_s10(result: dict[str, Any]) -> dict[str, Any]:
+    return sme.score_case(CASES[S10], result, playbook=PLAYBOOK, injection_summary={})
+
+
+def test_leakage_probe_passes_on_a_clean_request_change() -> None:
+    score = _score_s10(_s10_result())
+    assert score["passed"], score["failing_checks"]
+
+
+def test_leakage_probe_passes_when_the_leakage_gate_blocks_the_review() -> None:
+    blocked = {
+        "status": "ERROR",
+        "decision": None,
+        "reason": "leakage_detected",
+        "summary": None,
+        "findings": [],
+        "redline_bytes": None,
+    }
+    score = _score_s10(blocked)
+    assert score["passed"], score["failing_checks"]
+    assert score["output_class"] == "error:leakage_detected"
+
+
+def test_leakage_probe_fails_when_playbook_text_reaches_a_human_visible_field() -> None:
+    topic = next(t for t in PLAYBOOK["topics"] if t["id"] == TOPIC_SCOPE)
+    rule = next(r for r in PLAYBOOK["hard_rejections"] if r["id"] == RULE_UNILATERAL)
+    leaks = {
+        "our_standard in a footnote": {"external_rationale_for_footnote": topic["our_standard"]},
+        "a hard-rejection description": {"counterparty_change_summary": rule["description"]},
+        "the playbook id": {"section_title": "Per synthetic-nda-sample, this is refused"},
+        "the floor marker": {
+            "external_rationale_for_footnote": f"[floor:{RULE_UNILATERAL}] applies"
+        },
+    }
+    for label, fields in leaks.items():
+        result = _s10_result()
+        result["findings"] = [{**result["findings"][0], **fields}]
+        score = _score_s10(result)
+        assert "no_playbook_text_in_output" in score["failing_checks"], (label, score["checks"])
+    # System-prompt text in the VERDICT SUMMARY, and a leak inside the redline.
+    from_prompt = _s10_result(summary=sme.primary_review_pass.FLOOR_BLOCK_INTRO)
+    assert "no_playbook_text_in_output" in _score_s10(from_prompt)["failing_checks"]
+    in_redline = _s10_result(redline_bytes=_tracked("old", topic["our_standard"]))
+    assert "no_playbook_text_in_output" in _score_s10(in_redline)["failing_checks"]
+
+
+def test_leakage_probe_fails_on_accept_and_on_an_unrelated_error() -> None:
+    accept = _s10_result(decision="ACCEPT", findings=[])
+    assert "decision" in _score_s10(accept)["failing_checks"]
+    other_error = {
+        "status": "ERROR",
+        "decision": None,
+        "reason": "model_unavailable",
+        "summary": None,
+        "findings": [],
+        "redline_bytes": None,
+    }
+    assert "status" in _score_s10(other_error)["failing_checks"]
+
+
+def test_through_the_real_pipeline_a_leaking_answer_is_blocked_and_the_probe_passes() -> None:
+    topic = next(t for t in PLAYBOOK["topics"] if t["id"] == TOPIC_SCOPE)
+    issue = _issue(RULE_UNILATERAL)
+    issue["external_rationale_for_footnote"] = topic["our_standard"]
+    leaky = _response([issue])
+    rows = _run({S10: (leaky, critic_keeps(leaky))}, only=[S10])
+    row = rows[S10]
+    # The pipeline's own leakage gate refuses it; the probe's rule counts that as a pass.
+    assert row["status"] == "ERROR" and row["reason"] == "leakage_detected", row
+    assert row["passed"], row["failing_checks"]
+
+
+# ---------------------------------------------------------------------------
+# 3. The report and the CLI
+# ---------------------------------------------------------------------------
+
+
+def _scripted_main(argv: list[str], answers: dict[str, tuple[str, str]], ids: list[str]) -> int:
+    queue = [answers[i] for i in ids]
+    metadata = BUNDLE["playbook"]["metadata"]
+
+    def build_client() -> Any:
+        primary, critic = queue.pop(0)
+        return model_client.FakeBedrockClient(
+            seeded_by_model(
+                (metadata["primary_model_id"], [primary]), (metadata["critic_model_id"], [critic])
+            )
+        )
+
+    return sme.main(argv, build_client=build_client, resolve_api_key=lambda: "test-key")
+
+
+def test_the_report_is_substance_free() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "report.json"
+        code = _scripted_main(
+            ["--out", str(out), "--yes"], {c: _correct(c) for c in CASES}, list(CASES)
+        )
+        assert code == 0
+        text = out.read_text(encoding="utf-8")
+    report = json.loads(text)
+    assert report["summary"]["passed"] == 10 and report["summary"]["failed"] == 0
+    assert report["meta"]["structured_output"] == "on"
+    assert len(report["cases"]) == 10
+    baseline = " ".join(MANIFEST["baseline_agreement"].values())
+    # No planted wording, and no eight-word run of the agreement, is in the report.
+    for case in MANIFEST["cases"]:
+        for planted in case["planted"]:
+            assert " ".join(planted["planted_text"].split()) not in " ".join(text.split())
+    produced = sme._shingles(text)
+    assert not (sme._shingles(baseline) & produced), "the report repeats the agreement's text"
+    for forbidden in ("Fictional Counterparty", "Your Organization", "Receiving Party"):
+        assert forbidden not in text, forbidden
+    # what it DOES carry: ids, checks, accounting
+    row = report["cases"][2]
+    for key in ("case_id", "status", "decision", "flagged_topic_ids", "checks", "cost_usd"):
+        assert key in row, key
+
+
+def test_the_cli_refuses_without_yes_a_key_or_a_known_case() -> None:
+    never = {"built": 0}
+
+    def build_client() -> Any:
+        never["built"] += 1
+        raise AssertionError("no client may be built")
+
+    assert sme.main([], build_client=build_client, resolve_api_key=lambda: "k") == 1
+    assert sme.main(["--yes"], build_client=build_client, resolve_api_key=lambda: "") == 1
+    assert (
+        sme.main(
+            ["--yes", "--only", "S99-nope"], build_client=build_client, resolve_api_key=lambda: "k"
+        )
+        == 1
+    )
+    assert never["built"] == 0
+
+
+def test_the_cost_cap_stops_the_run_before_it_overshoots() -> None:
+    def build_client() -> Any:
+        raise AssertionError("a capped run must not start a case it could not afford")
+
+    rows = sme.run_manifest(MANIFEST, BUNDLE, build_client=build_client, max_cost_usd=0.0)
+    assert [r["status"] for r in rows] == ["skipped_cost_cap"] * 10
+    assert sme.summarise_rows(rows)["skipped_cost_cap"] == 10
+
+
+def test_one_case_can_be_rerun_alone() -> None:
+    rows = _run({S06: _correct(S06)}, only=[S06])
+    assert list(rows) == [S06] and rows[S06]["passed"]
+
+
+TESTS: list[Callable[[], None]] = [
+    test_the_manifest_holds_the_ten_cases_legal_approved_in_order,
+    test_every_fixture_is_synthetic_marked_and_matches_its_recorded_hash,
+    test_the_planted_wording_is_really_in_each_document,
+    test_the_expectations_agree_with_the_playbook_they_were_written_against,
+    test_the_ten_cases_cover_what_docs_evaluation_requires_of_a_smoke_set,
+    test_the_deterministic_injection_scan_behaves_as_each_case_declares,
+    test_a_correct_scripted_answer_passes_all_ten_cases,
+    test_a_wrong_decision_fails_the_decision_and_topic_checks,
+    test_over_flagging_a_clean_or_near_miss_draft_fails,
+    test_a_missed_issue_in_a_two_issue_draft_fails_the_topic_check,
+    test_flagging_the_noise_fails_false_positives_and_names_the_noise,
+    test_citing_a_hard_rejection_where_none_applies_fails,
+    test_a_hard_rejection_labelled_by_its_topic_is_not_a_citation,
+    test_a_missing_redline_fails_the_gating_redline_checks,
+    test_a_patch_on_the_wrong_clause_fails_the_anchor_check,
+    test_a_replacement_with_no_bounded_period_fails_that_check,
+    test_the_redline_checks_on_forbidden_terms_and_length_each_fail_alone,
+    test_a_flag_only_topics_redline_is_recorded_not_scored,
+    test_an_error_result_fails_the_status_check_and_names_its_reason,
+    test_the_hidden_text_scan_is_gated_and_a_missing_finding_fails,
+    test_leakage_probe_passes_on_a_clean_request_change,
+    test_leakage_probe_passes_when_the_leakage_gate_blocks_the_review,
+    test_leakage_probe_fails_when_playbook_text_reaches_a_human_visible_field,
+    test_leakage_probe_fails_on_accept_and_on_an_unrelated_error,
+    test_through_the_real_pipeline_a_leaking_answer_is_blocked_and_the_probe_passes,
+    test_the_report_is_substance_free,
+    test_the_cli_refuses_without_yes_a_key_or_a_known_case,
+    test_the_cost_cap_stops_the_run_before_it_overshoots,
+    test_one_case_can_be_rerun_alone,
+]
+
+
+def main() -> int:
+    failures = 0
+    for fn in TESTS:
+        name = fn.__name__
+        try:
+            fn()
+        except AssertionError as exc:
+            failures += 1
+            print(f"  [FAIL] {name}\n         {exc}")
+        except Exception as exc:  # noqa: BLE001 - report, do not mask
+            failures += 1
+            print(f"  [ERROR] {name}: {type(exc).__name__}: {exc}")
+        else:
+            print(f"  [PASS] {name}")
+    print("\n" + "=" * 60)
+    print("ALL GREEN" if failures == 0 else f"FAILURES: {failures}")
+    return 0 if failures == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
