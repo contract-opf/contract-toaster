@@ -23,7 +23,7 @@ advice.
   | Target | Review pipeline |
   |---|---|
   | Docker Compose | **Real.** `scripts/review_spine.py::run_review` driven by a live model client. |
-  | AWS | **Mock.** A Lambda stage returns a pre-baked, clearly-synthetic redline. |
+  | AWS | **Real, not yet run live.** A container-image Lambda stage runs the same chain with a Bedrock client (`LiveBedrockModelClient`); verified offline against a fake model, never against a deployed stack. |
 
 - **Docker Compose runs the real review.** `backend/src/pipeline_runner.py`
   selects `run_real_pipeline` when `MODEL_PROVIDER=openrouter`, running the full
@@ -34,12 +34,21 @@ advice.
   [The OpenRouter key](../deploy/dts/README.md#the-openrouter-key)). With `MODEL_PROVIDER`
   unset it falls back to `run_mock_pipeline`, which is the escape hatch for
   tests and for callers that do not want a live model call.
-- **AWS does not.** `infra/lib/nested/pipeline-stack.ts` still wires
-  `MockReviewStageFunction` as the review stage. Replacing it is #29 (the old #243 in pre-migration docs), which was
-  **deliberately deferred past the open-source launch** by an owner decision on
-  2026-07-14 — it is not an oversight, and it is tracked by its own milestone
-  ("AWS real-pipeline acceptance — deferred") so that Phase 2 completing on the
-  Docker Compose target can never be read as cross-deployment parity.
+- **AWS now has the same review stage in code, but it is unproven live.**
+  `infra/lib/nested/pipeline-stack.ts` wires `ReviewStageFunction`, a
+  container-image Lambda (`infra/lambda/review_stage/`) that runs
+  `scripts/review_spine.py::run_review` with `LiveBedrockModelClient` (#29, the
+  old #243 in pre-migration docs; it replaced the mock review Lambda). It is
+  tested offline (`tests/test_real_review_lambda.py`: the real chain over a fake
+  model and a fake S3) and `cdk synth` stages it, but it has never run against
+  a deployed stack or real Bedrock, and it is **not at spend parity**: it holds
+  no DynamoDB access, so it reserves no Floor-judge top-up and persist still
+  settles at $0 (#240). It also has no runtime active-bundle re-verification
+  and cannot see an admin-uploaded OPF bundle (only the checked-in registry
+  bundle). The owner decision of 2026-07-14 deferring AWS real-pipeline
+  acceptance still stands; its milestone ("AWS real-pipeline acceptance —
+  deferred") is what tracks the live proof, so Phase 2 completing on the Docker
+  Compose target is still not cross-deployment parity.
 - **A review completes end-to-end on both.** PENDING → RUNNING → DONE with a
   downloadable `.docx`. The reviewer UI shows the result behind the required
   pre-download trust-calibration gate (confidence band + critic-delta indicator).
@@ -60,7 +69,7 @@ advice.
   returns a canned fixture when `MODEL_PROVIDER` is unset — stamps no
   `completed_at`, so those rows are never samples and cannot drag a real
   deployment's estimate toward zero. The AWS persist stage does stamp it, and
-  should: on that target a mock review IS what a review takes there.
+  should: it is the moment the row reached `DONE` on either target.
 - **"Run again" restores settings, never the document.** A burnt review and
   every History row offer a *Run again* control (issue #70) that puts the
   playbook, markup dial, footnote audience and per-review instructions back the
@@ -203,10 +212,15 @@ with real infra failures hidden in the FLAKY bucket.
 ## Next steps (roadmap for a reviewer)
 
 **To bring the AWS target to parity with Docker Compose:**
-1. **Replace the AWS mock Step Functions stage** with the same tested `scripts/`
-   chain the Docker Compose target already runs, driven by a real model client.
-   The `OpenRouterModelClient` exists; the AWS Bedrock client is still deferred.
-   This is #29, and it carries its own milestone.
+1. **Prove the AWS review stage live, and give it spend parity.** The mock
+   stage is replaced (#29): `infra/lambda/review_stage/` runs the same tested
+   `scripts/` chain the Docker Compose target runs, driven by
+   `LiveBedrockModelClient`. What remains is to deploy it and run a review
+   against real Bedrock, and to close the gaps the Lambda leaves on purpose —
+   Floor-judge reservation and actual-cost settlement, the verdict summary on
+   the reviews row (it is written to `outputs/<review_id>/analysis.json`, not
+   Step Functions state), runtime active-bundle verification and admin-uploaded
+   OPF bundles (#240; the milestone "AWS real-pipeline acceptance — deferred").
    (The spend model already prices OpenRouter reviews per model, from the
    rates in `model-policy/openrouter.json`, so the daily cap covers the
    Docker Compose target today.)

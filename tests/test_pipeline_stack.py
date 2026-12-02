@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
 Structural gate for issue #59: async review pipeline (Step Functions
-skeleton, started directly by the API) — mock-first MVP scope (epic #123).
+skeleton, started directly by the API). Issue #29 replaced the mock review
+Lambda this gate was first written around with the REAL review stage.
 
-Per the epic #123 mock-first scope and the reconciliation section of #59
-itself, this issue builds the ORCHESTRATION PLUMBING with a MOCK review
-Lambda — not the real extract/retrieve/primary/critic/redline stages.
+Issue #59 built the ORCHESTRATION PLUMBING around a mock review Lambda;
+issue #29 swapped that one task for a container-image Lambda that runs the
+real review chain (scripts/review_spine.py::run_review) with the Bedrock
+client. Extract / retrieve / audit are still pass-through stubs.
 
 Verifies:
 
@@ -13,11 +15,12 @@ Verifies:
      machine named contract-toaster-{env}. No SQS queue or DLQ anywhere in the
      review entry path (grep the whole infra/lib tree).
 
-  B. State machine has the stage skeleton: extract -> retrieve -> primary
-     review -> adversarial review -> redline -> persist -> audit, each a
-     stubbed/mock task. The mock review task returns a canned result keyed
-     by playbook_id (eiaa -> REQUEST_CHANGE from a pre-baked S3 redline;
-     nda -> ERROR, reason "playbook_coming_soon").
+  B. State machine has the stage skeleton: extract -> retrieve -> review
+     (primary + adversarial passes) -> redline -> persist -> audit. The review
+     task invokes the REAL review-stage handler (a container-image Lambda,
+     infra/lambda/review_stage/): no mock_review reference, directory or
+     canned playbook_id result remains, the stage is not retried (paid,
+     non-idempotent), and the pre-baked redline fixture is no longer seeded.
 
   C. Each stage has its own Timeout/retry policy; a Catch-all routes to an
      ERROR-handling state that updates the reviews row and releases the
@@ -37,7 +40,8 @@ Verifies:
   G. Pipeline task role is least-privilege: pipelineReviewRole is the ONLY
      role in the infra tree granted bedrock:InvokeModel scoped to the
      primary/critic review model ARNs, and the ONLY role granted
-     bedrock:Retrieve / bedrock:RetrieveAndGenerate. Reconciled with issue
+     bedrock:Retrieve / bedrock:RetrieveAndGenerate (and, since issue #29,
+     the role the real review stage runs as). Reconciled with issue
      #60: a Bedrock Knowledge Base service role (bedrock.amazonaws.com-
      assumed) MAY separately hold bedrock:InvokeModel scoped ONLY to the
      embedding-model ARN (amazon.titan-embed-text-v2 or equivalent) for
@@ -91,7 +95,10 @@ DATA_STACK_PATH = INFRA_LIB / "nested" / "data-stack.ts"
 TOP_STACK_PATH = INFRA_LIB / "contract-toaster-stack.ts"
 REVIEWS_PY_PATH = BACKEND_SRC / "reviews.py"
 RECONCILER_PY_PATH = INFRA / "lambda" / "orphan_reconciler" / "handler.py"
-MOCK_REVIEW_PY_PATH = INFRA / "lambda" / "mock_review" / "handler.py"
+REVIEW_STAGE_DIR = INFRA / "lambda" / "review_stage"
+REVIEW_STAGE_PY_PATH = REVIEW_STAGE_DIR / "handler.py"
+REVIEW_STAGE_DOCKERFILE_PATH = REVIEW_STAGE_DIR / "Dockerfile"
+RETIRED_MOCK_REVIEW_DIR = INFRA / "lambda" / "mock_review"
 
 
 def _read(path: Path) -> str:
@@ -170,8 +177,8 @@ def check_a_state_machine_no_sqs() -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def check_b_stage_skeleton_mock_task() -> list[str]:
-    print("\nCheck B: stage skeleton (extract..audit) + mock review task …")
+def check_b_stage_skeleton_real_review_task() -> list[str]:
+    print("\nCheck B: stage skeleton (extract..audit) + the REAL review task (issue #29) …")
     failures: list[str] = []
 
     if not PIPELINE_STACK_PATH.is_file():
@@ -185,49 +192,90 @@ def check_b_stage_skeleton_mock_task() -> list[str]:
             f"pipeline-stack.ts references the '{stage}' stage",
         )
 
-    # primary + adversarial review stages (mock)
-    has_primary = bool(re.search(r"primary.?review|mock.?review", text, re.IGNORECASE))
-    failures += _assert(
-        has_primary,
-        "pipeline-stack.ts references a primary/mock review stage",
-    )
     has_adversarial = bool(re.search(r"adversarial|critic", text, re.IGNORECASE))
     failures += _assert(
         has_adversarial,
         "pipeline-stack.ts references an adversarial/critic review stage",
     )
 
-    # Mock Lambda handler source exists and returns canned results per playbook_id.
+    # --- the mock is gone, everywhere ---------------------------------------
     failures += _assert(
-        MOCK_REVIEW_PY_PATH.is_file(),
-        "infra/lambda/mock_review/handler.py exists",
-        f"Expected: {MOCK_REVIEW_PY_PATH}",
+        not RETIRED_MOCK_REVIEW_DIR.exists(),
+        "infra/lambda/mock_review is deleted",
+        f"Still present: {RETIRED_MOCK_REVIEW_DIR}",
     )
-    if MOCK_REVIEW_PY_PATH.is_file():
-        mock_text = _read(MOCK_REVIEW_PY_PATH)
+    failures += _assert(
+        not re.search(r"mock_review|mock-review|MockReview|mockReview", text),
+        "pipeline-stack.ts has no mock_review / MockReview reference",
+    )
+    failures += _assert(
+        "MockRedlineFixtureDeployment" not in text and "mock-fixtures" not in text,
+        "pipeline-stack.ts no longer seeds or reads the pre-baked mock redline fixture",
+    )
+
+    # --- the real review stage ----------------------------------------------
+    failures += _assert(
+        REVIEW_STAGE_PY_PATH.is_file() and REVIEW_STAGE_DOCKERFILE_PATH.is_file(),
+        "infra/lambda/review_stage/ has handler.py and a Dockerfile",
+    )
+    failures += _assert(
+        bool(re.search(r"new lambda\.DockerImageFunction\(\s*this,\s*'ReviewStageFunction'", text))
+        and "infra/lambda/review_stage/Dockerfile" in text,
+        "the review stage is a container-image Lambda built from infra/lambda/review_stage/Dockerfile",
+    )
+    failures += _assert(
+        bool(
+            re.search(
+                r"new tasks\.LambdaInvoke\(this, 'ReviewStage',\s*\{\s*lambdaFunction: reviewFn",
+                text,
+            )
+        )
+        and bool(re.search(r"\.next\(reviewStage\)\s*\.next\(redlineStage\)", text)),
+        "the state machine's review task invokes the real review function, between mark-running and redline",
+    )
+    failures += _assert(
+        "retry: false" in text and "'RunReview'" in text,
+        "the review stage opts out of the state-machine retry (paid, non-idempotent, minutes long)",
+    )
+    # Timeout sanity: the Lambda must be able to finish a multi-minute two-pass
+    # review but stay inside the execution-level timeout.
+    m = re.search(r"const REVIEW_STAGE_TIMEOUT = cdk\.Duration\.minutes\((\d+)\)", text)
+    e = re.search(r"const EXECUTION_TIMEOUT = cdk\.Duration\.minutes\((\d+)\)", text)
+    failures += _assert(
+        m is not None and e is not None and 5 <= int(m.group(1)) < int(e.group(1)) <= 15,
+        "REVIEW_STAGE_TIMEOUT fits a multi-minute review and sits inside EXECUTION_TIMEOUT (<= 15 min)",
+        f"review={m.group(1) if m else None} execution={e.group(1) if e else None}",
+    )
+
+    if REVIEW_STAGE_PY_PATH.is_file():
+        handler_text = _read(REVIEW_STAGE_PY_PATH)
         failures += _assert(
-            "REQUEST_CHANGE" in mock_text and "eiaa" in mock_text,
-            "mock_review handler returns REQUEST_CHANGE for playbook_id == 'eiaa'",
+            "review_spine.run_review" in handler_text and "LiveBedrockModelClient" in handler_text,
+            "the review handler runs review_spine.run_review with LiveBedrockModelClient",
         )
         failures += _assert(
-            "playbook_coming_soon" in mock_text and "nda" in mock_text,
-            "mock_review handler returns reason playbook_coming_soon for playbook_id == 'nda'",
+            not re.search(
+                r"pre.?baked|mock-fixtures|MOCK_REVIEW_DELAY|time\.sleep",
+                handler_text.split('"""', 2)[2],  # the code, not its docstring
+            ),
+            "the review handler carries no canned result, pre-baked fixture or artificial delay",
         )
         failures += _assert(
-            bool(re.search(r"time\.sleep|asyncio\.sleep|delay", mock_text, re.IGNORECASE)),
-            "mock_review handler waits briefly (exercises PENDING -> RUNNING -> DONE polling)",
+            "TODO #240" in handler_text,
+            "the review handler records the spend-parity gap as a TODO against issue #240",
         )
-        # Pointer-only check: the handler must reference S3 keys/pointers,
-        # and must not read/pass a full document body inline (no doc_text /
-        # document_content / document_body style fields in the payload).
+        # Pointer-only check: S3 keys cross the boundary, a full document body
+        # does not (the runtime scan is tests/test_pipeline_execution_history_scan.py).
         failures += _assert(
-            bool(re.search(r"s3_key|s3://|bucket", mock_text, re.IGNORECASE))
+            bool(re.search(r"s3_key|bucket", handler_text, re.IGNORECASE))
             and not bool(
                 re.search(
-                    r"doc_text|document_content|document_body|full_text", mock_text, re.IGNORECASE
+                    r"doc_text|document_content|document_body|full_text",
+                    handler_text,
+                    re.IGNORECASE,
                 )
             ),
-            "mock_review handler payload is pointer-only (S3 keys, not inline document text)",
+            "review handler payload is pointer-only (S3 keys, not inline document text)",
         )
 
     return failures
@@ -660,12 +708,12 @@ def check_k_cdk_synth() -> list[str]:
 
 
 def main() -> int:
-    print("Async review pipeline structural gate (issue #59, mock-first MVP scope)")
+    print("Async review pipeline structural gate (issue #59; real review stage, issue #29)")
     print("=" * 70)
 
     all_failures: list[str] = []
     all_failures += check_a_state_machine_no_sqs()
-    all_failures += check_b_stage_skeleton_mock_task()
+    all_failures += check_b_stage_skeleton_real_review_task()
     all_failures += check_c_timeout_retry_catch()
     all_failures += check_d_execution_level_timeout()
     all_failures += check_e_cmk_encryption()

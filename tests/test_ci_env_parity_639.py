@@ -114,8 +114,8 @@ STDLIB = set(sys.stdlib_module_names)
 # Repo-local module roots. A top-level import that resolves to a file under one
 # of these is repo code, not a dependency, whatever sys.path happens to say.
 # Files that put an UNUSUAL directory on sys.path (e.g.
-# tests/test_pipeline_execution_history_scan.py importing the real
-# infra/lambda/mock_review/handler.py) are handled by reading their own
+# tests/test_pipeline_execution_history_scan.py, which formerly put the real
+# infra/lambda/mock_review/handler.py's directory on it) are handled by reading their own
 # `sys.path.insert(...)` expressions — see _syspath_dirs().
 MODULE_ROOTS = (
     REPO_ROOT,

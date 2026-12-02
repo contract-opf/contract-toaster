@@ -5,7 +5,7 @@ either an ACCEPT decision or a redlined `.docx` with in-place tracked changes
 and footnoted rationales, reviewed against your codified negotiating position
 (a "playbook").
 
-> **Reviewing this repo?** Start with **[docs/REVIEW-GUIDE.md](docs/REVIEW-GUIDE.md)** — an honest orientation to what actually works today (the Docker Compose target runs the real review pipeline; the AWS target still runs a mock review stage), the two deployment targets, how to see it running, and the roadmap.
+> **Reviewing this repo?** Start with **[docs/REVIEW-GUIDE.md](docs/REVIEW-GUIDE.md)** — an honest orientation to what actually works today (the Docker Compose target runs the real review pipeline; the AWS target now runs the same chain in a container-image Lambda against Bedrock, without the in-process runner's spend handling, and has not been deployed end-to-end), the two deployment targets, how to see it running, and the roadmap.
 
 ## Status
 
@@ -103,7 +103,7 @@ fixtures paths — adding a contract type never requires a code change.
 
 - **Frontend.** React SPA on AWS Amplify Hosting. Cognito user pool federated to Google as the only IdP, hosted-domain restricted.
 - **Backend.** Python (FastAPI) container on AWS App Runner serving the API only. That image runs Python 3.12 (`backend/Dockerfile`); everything else, including the Docker Compose image, is on 3.13. Builds go through CI (CodeBuild or equivalent): tests and scans run, a signed container image is pushed to ECR, and App Runner is pinned to an immutable image **digest** that is promoted deliberately. A merge to `main` never auto-mutates production legal behavior.
-- **Review pipeline.** Reviews run asynchronously: on AWS the API starts a Step Functions execution **directly** (extract → primary review → adversarial review → leakage scan → redline → persist; its review stage is still a mock there), and on Docker Compose an in-process worker runs the real chain. The UI polls for the result. There is no SQS buffer on the entry path. Idempotency comes from a submission record, one spend reservation per `review_id`, deterministic Step Functions execution names, and retry-safe "ensure execution started" semantics.
+- **Review pipeline.** Reviews run asynchronously: on AWS the API starts a Step Functions execution **directly** (extract → primary review → adversarial review → leakage scan → redline → persist; its review stage is the real chain in a container-image Lambda there), and on Docker Compose an in-process worker runs the real chain. The UI polls for the result. There is no SQS buffer on the entry path. Idempotency comes from a submission record, one spend reservation per `review_id`, deterministic Step Functions execution names, and retry-safe "ensure execution started" semantics.
 - **LLM.** A two-pass (reviewer + adversarial critic) design. The AWS design calls Anthropic Claude via Amazon Bedrock (single-region, `us-east-1`, native model ID — no cross-region inference profile); the Docker Compose target, which is the one that runs real reviews today, calls models through **OpenRouter** and needs an OpenRouter API key (see [The OpenRouter key](deploy/dts/README.md#the-openrouter-key)). The model is governed by an explicit model-policy matrix: primary model, critic model, embedding model, optional fallback, region, request contract, evaluation run, and cost assumptions. v1 pins **the same model (Opus 4.8) on both passes** (issue #148): the critic, which has the last word (ADR 0001, issue #136), is the stronger model, and the reviewer runs on it too so the two passes share one prompt cache — unless a future evaluated policy says otherwise.
 - **Retrieval: dormant by decision.** No review retrieves precedent today. The deterministic keyword/rule detectors for hard-rejection terms do run; the designed semantic layer (a Bedrock Knowledge Base over S3 Vectors) and corpus activation are parked, and only the ingestion half exists (`POST /api/corpus`, which produces a draft snapshot nothing reads). [docs/rag-dormant.md](docs/rag-dormant.md) has the status and what reviving it would take.
 - **Storage.** S3 (uploads, redlines, corpus, audit; governance object lock on corpus and audit; admin-configurable document retention plus storage-level legal hold). DynamoDB (users, playbooks, playbook versions, reviews, audit log, cost ledger). Immutable audit rows contain only non-substantive audit facts; model rationales and critic deltas live only in retention-governed confidential storage.
@@ -220,7 +220,7 @@ empty-shell state).
 - **More playbooks:** [contract-opf/playbooks](https://github.com/contract-opf/playbooks) — published OPF playbooks (pedagogical examples; see that repository's `PLAYBOOK-POLICY.md`).
 - **Author your own:** write an [OPF](https://github.com/contract-opf/opf) 0.6 JSON document against `playbooks/opf/playbook.schema-0.6.json` (an engine-compiled playbook from [playbook-engine](https://github.com/contract-opf/playbook-engine) already is one), then add one entry to `playbooks/registry.json`. No code change is required to add an agreement type — see [docs/playbook-governance.md](docs/playbook-governance.md) for versioning and approval.
 
-Full instructions, what's mocked, and what to expect are in
+Full instructions, what's stubbed, and what to expect are in
 [docs/REVIEW-GUIDE.md](docs/REVIEW-GUIDE.md) and
 [deploy/dts/README.md](deploy/dts/README.md).
 
@@ -228,7 +228,7 @@ Full instructions, what's mocked, and what to expect are in
 
 This repo is a work in progress; the AWS deployment (App Runner, Amplify
 Hosting, Cognito, Step Functions) is not yet reachable end-to-end from a
-fresh clone, and its review stage is still a mock — see
+fresh clone, and its review stage has not been run against a live deployment — see
 [docs/REVIEW-GUIDE.md](docs/REVIEW-GUIDE.md) for the current status and
 blocking issues.
 

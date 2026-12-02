@@ -14,7 +14,7 @@ ContractToasterStack  (contract-toaster-dev | contract-toaster-prod)
 ├── KmsKeysStack        — per-data-class CMKs: uploads, outputs, corpus, audit, DynamoDB (hardened only), Step Functions (always)
 ├── DataStack           — S3 buckets and DynamoDB tables
 ├── AuthStack           — Cognito user pool + Google IdP, pre-token Lambda
-├── PipelineStack       — Step Functions review pipeline and its Lambdas (the review stage is still a MOCK on this target)
+├── PipelineStack       — Step Functions review pipeline and its Lambdas (the review stage is the real chain, a container-image Lambda built from `infra/lambda/review_stage/`)
 ├── CicdStack           — CodeBuild CI, cosign signing, ECR
 ├── AppStack            — App Runner API service, pinned to an image digest
 ├── WafStack            — WAF WebACL in front of App Runner (hardened only; skipped under profile=minimal)
@@ -208,7 +208,16 @@ end-to-end minimal deploy on those two fronts.
 
 Each nested stack is a logical domain boundary; see the stack list above for
 what each one creates. Two are deliberately incomplete on this target: the
-`PipelineStack` review stage is a mock Lambda (the Docker Compose target runs
-the real review chain), and the `ObservabilityStack` dashboard renders several
-tiles as placeholder text until the custom metrics behind them exist — see
+`PipelineStack` still has pass-through extract / retrieve / audit stubs and
+does not yet give the review stage the in-process runner's spend handling
+(issue #29 made the review stage itself real; spend parity is #240), and the
+`ObservabilityStack` dashboard renders several tiles as placeholder text until
+the custom metrics behind them exist — see
 [docs/implementation-status.md](../docs/implementation-status.md).
+
+The review stage is a **container-image Lambda** (`lambda.DockerImageFunction`,
+`infra/lambda/review_stage/Dockerfile`, built from the repo root). `cdk synth`
+only stages the build context; **`cdk deploy` builds and pushes the image, so
+it needs a Docker daemon** and push access to the CDK bootstrap ECR repository.
+That image is not part of the cosign-verified CodeBuild promotion path the App
+Runner backend image uses.

@@ -31,8 +31,6 @@ forged-claim-shaped rows, a schema-validating fake DynamoDB client).
 Exit codes: 0 = all tests pass, 1 = one or more tests failed.
 """
 
-import importlib.util
-import os
 import sys
 import types
 import unittest
@@ -146,27 +144,6 @@ assert not hasattr(_download_module, "MAX_CONCURRENT_REVIEWS"), (
     "defect unless it is also decremented somewhere, which this module has "
     "no way to do."
 )
-
-
-# ---------------------------------------------------------------------------
-# Load the mock review Lambda handler (issue #59 swap point), the single
-# stage that stamps output_s3_key onto the reviews row. It has no third-party
-# dependencies (os/time/typing only), so it loads directly. Force the
-# artificial PENDING->RUNNING delay to 0 (read at import time) so the
-# regression test stays fast.
-# ---------------------------------------------------------------------------
-MOCK_REVIEW_HANDLER_PATH = REPO_ROOT / "infra" / "lambda" / "mock_review" / "handler.py"
-
-
-def _load_mock_review_handler():
-    os.environ["MOCK_REVIEW_DELAY_SECONDS"] = "0"
-    spec = importlib.util.spec_from_file_location("mock_review_handler", MOCK_REVIEW_HANDLER_PATH)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-_mock_review_handler = _load_mock_review_handler()
 
 
 # ---------------------------------------------------------------------------
@@ -837,53 +814,12 @@ class TestPerUserLimits(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Regression — the mock review pipeline's produced output_s3_key must satisfy
-# download.py's key-binding contract (AC2). The mock review handler is the
-# single swap point that stamps output_s3_key onto the reviews row; it once
-# emitted ``outputs/<owner_sub>/<review_id>/out.docx`` while download.py
-# enforces exactly ``outputs/<review_id>/...``, so every real
-# GET /api/reviews/{id}/output would have 403'd once persist wrote that key.
-# This binds the producer and the validator together so they cannot drift.
+# The producer/validator binding for the pipeline's output_s3_key (issue #71
+# AC2) -- the review-stage Lambda's key must satisfy
+# _validate_s3_key_bound_to_review -- lives in tests/test_real_review_lambda.py
+# (issue #29), not here: that handler imports the real backend chain and so
+# needs the real boto3, which this file replaces with a stub on purpose.
 # ---------------------------------------------------------------------------
-
-
-class TestMockPipelineKeyMatchesDownloadContract(unittest.TestCase):
-    """The output_s3_key the mock review handler produces must pass
-    _validate_s3_key_bound_to_review for the same review_id."""
-
-    REVIEW_ID = "00000000-0000-4000-a000-000000000001"
-    OWNER_SUB = "owner-sub-aaa111"
-
-    def test_eiaa_output_key_passes_download_validator(self) -> None:
-        """The eiaa REQUEST_CHANGE path's output key is downloadable."""
-        event = {
-            "review_id": self.REVIEW_ID,
-            "playbook_id": "eiaa",
-            "owner_sub": self.OWNER_SUB,
-            "upload_s3_key": f"uploads/{self.OWNER_SUB}/{self.REVIEW_ID}/in.docx",
-        }
-        result = _mock_review_handler.handler(event)
-
-        output_key = result["output_s3_key"]
-        self.assertIsNotNone(output_key, "eiaa path must produce an output key")
-        # Must NOT raise — the produced key is scoped to exactly this review's
-        # outputs prefix, with no owner_sub segment.
-        _validate_s3_key_bound_to_review(output_key, self.REVIEW_ID)
-        self.assertEqual(output_key, f"outputs/{self.REVIEW_ID}/out.docx")
-
-    def test_manual_review_paths_produce_no_output_key(self) -> None:
-        """The MANUAL_REVIEW_REQUIRED paths carry no downloadable output."""
-        for playbook_id in ("nda", "totally-unknown-playbook"):
-            event = {
-                "review_id": self.REVIEW_ID,
-                "playbook_id": playbook_id,
-                "owner_sub": self.OWNER_SUB,
-            }
-            result = _mock_review_handler.handler(event)
-            self.assertIsNone(
-                result["output_s3_key"],
-                f"playbook {playbook_id!r} must not point at a downloadable output",
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -898,7 +834,6 @@ def _run_tests() -> int:
     suite.addTests(loader.loadTestsFromTestCase(TestKeyBoundToReviewId))
     suite.addTests(loader.loadTestsFromTestCase(TestPresignedUrlExpiry))
     suite.addTests(loader.loadTestsFromTestCase(TestPerUserLimits))
-    suite.addTests(loader.loadTestsFromTestCase(TestMockPipelineKeyMatchesDownloadContract))
 
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)

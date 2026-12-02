@@ -1,0 +1,294 @@
+"""
+Review stage Lambda -- issue #29: the real review, on the AWS Step Functions
+path. It replaces the mock review stage (infra/lambda/mock_review, deleted),
+which returned a canned decision and pointed at a pre-baked redline.
+
+This stage runs the SAME tested chain the Docker Compose target runs
+in-process -- `scripts/review_spine.py::run_review` (extract -> normalize ->
+primary -> critic -> reconcile -> leakage scan -> redline) -- driven by
+`backend/src/model_client.py::LiveBedrockModelClient` (issue #238), against
+the checked-in release bundle for `playbook_id` (its model ids overridden by
+the Bedrock model policy -- see `_bundle_with_policy_model_ids`). It is the ONE stage that
+reads the upload and produces the redline, so the downstream `redline` stage
+is now a fail-closed existence check rather than a copy (see
+infra/lambda/redline/handler.py).
+
+PACKAGING. Unlike every other infra/lambda/* package this one is a
+CONTAINER-IMAGE Lambda: the chain needs `backend/src`, a closure of
+`scripts/` modules, `playbooks/`, `model-policy/` and the backend's Python
+dependencies, none of which fit the "this directory is the asset" convention
+the self-contained handlers use. The image (infra/lambda/review_stage/
+Dockerfile, built from the REPO ROOT context) mirrors the repo tree under
+/var/task -- the layout backend/Dockerfile mirrors under /app -- so the
+`parents[2]`-relative REPO_ROOT arithmetic in model_client / review_spine /
+playbook_registry stays true. `_runtime_root()` below finds that root both in
+the image and in a source checkout (the unit tests).
+
+POINTER-ONLY PAYLOAD RULE (issue #19): the input and output of this Lambda
+carry S3 keys, review_id, and decision / reason tokens ONLY -- never document
+text, prompt text, findings, a summary or any model output. Step Functions
+persists state input/output in execution history (retained, console-visible,
+no classification boundary). The model-written verdict summary, findings and
+analysis report therefore go to storage: `outputs/<review_id>/analysis.json`
+(the same artifact, written by the same function, as the in-process runner).
+The `summary` field this stage's predecessor returned inline is NOT returned
+here -- it was a fixed non-substantive string, and the real one is model
+prose. (TODO #240: persist cannot read S3, so the reviews row has no
+`summary` on this path until the persist stage is reworked.)
+
+Input event shape (from the state machine, pointer-only):
+  {
+    "review_id": "...",
+    "playbook_id": "synthetic-nda-sample" | ...,
+    "upload_s3_key": "uploads/<owner_sub>/<review_id>/in.docx",
+    "owner_sub": "...",
+    # optional review-input fields, threaded exactly as the in-process runner
+    # reads them from the same execution input:
+    "toaster_guidance": "...", "notes_mode": "...", "markup_intensity": "...",
+    "instructions_text": "...",
+    "semaphore_acquired": true, ...
+  }
+
+Output shape (pointer-only):
+  {
+    "review_id": "...",
+    "decision": "REQUEST_CHANGE" | "ACCEPT" | null,
+    "reason": null | "<failure reason token>",
+    "output_s3_key": null | "outputs/<review_id>/out.docx",
+    "analysis_s3_key": "outputs/<review_id>/analysis.json",   # when written
+    "summary": null,
+    "semaphore_acquired": ..., "semaphore_wait_attempts": ..., "semaphore_give_up": ...
+  }
+
+`output_s3_key` is scoped to exactly `outputs/<review_id>/` -- the per-review
+prefix backend/src/download.py::_validate_s3_key_bound_to_review enforces
+before presigning a download (issue #71 AC2). It is a CLAIM, not yet a fact
+the row may record: this stage deliberately does NOT set
+`output_object_written`; the redline stage verifies the object exists and sets
+it, and persist records `output_s3_key` only when it is set (issue #188).
+
+FAILURE MAPPING (issue #133 retired MANUAL_REVIEW_REQUIRED; a review that does
+not complete is ERROR + a `reason` token, with no decision):
+  - an expected fail-closed result from `run_review` (oversized document,
+    unnormalizable input, leakage block, ...) -> returned as decision null +
+    the spine's own reason token;
+  - an unregistered playbook -> reason `unknown_playbook`;
+  - a classified model/provider failure (rate limit, timeout, unavailable
+    model, ...) -> returned the same way, with
+    `pipeline_runner.classify_failure_reason`'s token, so the row says WHY;
+  - anything `classify_failure_reason` cannot classify -> a sanitized
+    `ReviewStageError` is RAISED (type name only, never the exception text,
+    which can quote the document), so the state machine's shared Catch records
+    `failing_stage` = `run_review` with the honest `unhandled_exception` token
+    (see TransitionToErrorFunction in pipeline-stack.ts).
+
+KNOWN GAPS vs the in-process runner (deliberate, not forgotten):
+  - SPEND. The in-process runner reserves a Floor-judge top-up
+    (`reserve_floor_spend`) and settles actual model cost. This Lambda, like
+    the persist and orphan-reconciler mirrors, does neither: it passes no
+    `reserve_floor_spend` and persist settles at $0. TODO #240: spend parity
+    on the AWS path.
+  - It reads no DynamoDB, by design (this role holds no table grants): no
+    runtime active-bundle re-verification (`verify_submission_time_bundle`),
+    no admin-uploaded OPF bundle (only the checked-in registry bundle), no
+    entity roster, no invocation ledger, no live progress stages, no
+    cancellation checkpoint, no legal-hold tagging of the objects it writes.
+
+Environment variables:
+  UPLOADS_BUCKET   S3 bucket the upload is read from
+  OUTPUTS_BUCKET   S3 bucket the redline and analysis artifact are written to
+  AWS_REGION       set by the Lambda runtime; the Bedrock region
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import boto3
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+
+def _runtime_root() -> Path:
+    """The directory holding `scripts/review_spine.py`: /var/task in the image
+    (handler.py sits at its top), the repository root in a source checkout
+    (this file is infra/lambda/review_stage/handler.py)."""
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "scripts" / "review_spine.py").is_file():
+            return parent
+    raise RuntimeError("review stage runtime tree not found (scripts/review_spine.py missing)")
+
+
+_ROOT = _runtime_root()
+for _dir in (_ROOT / "backend" / "src", _ROOT / "scripts"):
+    if str(_dir) not in sys.path:
+        sys.path.insert(0, str(_dir))
+
+import pipeline_runner  # noqa: E402
+import playbook_registry  # noqa: E402
+import review_spine  # noqa: E402
+from attempt_diagnostics import make_attempt_diagnostic_write  # noqa: E402
+
+# The failure-stage token the state machine's Catch records for this stage
+# (pipeline-stack.ts withStageErrorHandling). `run_review` is the token the
+# frontend's STAGE_EXPLANATIONS already explains.
+FAILING_STAGE = "run_review"
+
+REASON_UNKNOWN_PLAYBOOK = "unknown_playbook"
+REASON_REDLINE_NOT_PERSISTED = "redline_not_persisted"
+
+_CARRIED_FIELDS = ("semaphore_acquired", "semaphore_wait_attempts", "semaphore_give_up")
+
+
+class ReviewStageError(RuntimeError):
+    """An unclassifiable failure, re-raised with NO exception text: the message
+    is the exception TYPE name only, because Step Functions' Catch payload
+    (`Cause`) carries the message and a model/document exception can quote the
+    document."""
+
+
+def _s3() -> Any:
+    return boto3.client("s3")
+
+
+def _build_model_client() -> Any:
+    # Via pipeline_runner's own module binding, so the client's exception
+    # classes are the ones `classify_failure_reason` isinstance-checks (the
+    # backend can be imported as `src.model_client` or as bare `model_client`,
+    # which are distinct module objects).
+    return pipeline_runner.model_client.LiveBedrockModelClient(
+        region_name=os.environ.get("AWS_REGION") or None
+    )
+
+
+def _bundle_with_policy_model_ids(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Pin the review's primary/critic model ids to the Bedrock model policy.
+
+    `review_spine.run_review` takes its model ids from the bundle's own
+    `playbook.metadata` first and falls back to the policy only when absent. A
+    checked-in bundle can carry stale ids (the sample NDA playbook still names
+    Sonnet 4.6 as the critic, which the policy retired in issue #148), and this
+    stage's IAM grant covers EXACTLY the policy's model ARNs -- so a bundle id
+    that disagrees with the policy would be an AccessDenied on the critic call,
+    after the primary had already been paid for. The in-process OpenRouter path
+    does the same override (`pipeline_runner._bundle_with_openrouter_model_ids`).
+    Returns a shallow-patched copy; the loaded bundle is never mutated."""
+    patched = dict(bundle)
+    playbook_section = dict(patched.get("playbook", {}))
+    metadata = dict(playbook_section.get("metadata", {}))
+    metadata["primary_model_id"] = pipeline_runner.model_client.primary_model_id()
+    metadata["critic_model_id"] = pipeline_runner.model_client.critic_model_id()
+    playbook_section["metadata"] = metadata
+    patched["playbook"] = playbook_section
+    return patched
+
+
+def _result(review_id: str, event: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    """The pointer-only output. Issue #190 (review round 1): every stage
+    LambdaInvoke uses `outputPath: '$.Payload'` with no `resultPath` merge, so
+    this return value WHOLLY REPLACES the state-machine payload. The
+    concurrency-semaphore flags are threaded through explicitly so
+    ReleaseConcurrencySlot still sees them and decrements the counter for a
+    successful review; dropping them would leak a slot per review."""
+    out: dict[str, Any] = {
+        "review_id": review_id,
+        "decision": None,
+        "reason": None,
+        "output_s3_key": None,
+        "summary": None,
+    }
+    out.update(fields)
+    for name in _CARRIED_FIELDS:
+        out[name] = event.get(name)
+    return out
+
+
+def _error(review_id: str, event: dict[str, Any], reason: str, **fields: Any) -> dict[str, Any]:
+    return _result(review_id, event, decision=None, reason=reason, output_s3_key=None, **fields)
+
+
+def run_review_stage(
+    event: dict[str, Any],
+    *,
+    s3_client: Any,
+    client: Any,
+) -> dict[str, Any]:
+    """The stage body, with the S3 client and the model client injected (the
+    unit tests' seam; `handler` supplies the real ones)."""
+    review_id = event["review_id"]
+    playbook_id = event.get("playbook_id", "")
+    upload_key = event["upload_s3_key"]
+    if not review_id or "/" in review_id or not upload_key.startswith("uploads/"):
+        # Malformed pointer. Fail closed via the shared Catch rather than
+        # building an output key from an attacker-shaped id.
+        raise ReviewStageError("invalid_pointer")
+
+    try:
+        bundle = _bundle_with_policy_model_ids(pipeline_runner._load_playbook_bundle(playbook_id))
+    except playbook_registry.PlaybookNotRegisteredError:
+        return _error(review_id, event, REASON_UNKNOWN_PLAYBOOK)
+
+    try:
+        docx_bytes = s3_client.get_object(Bucket=os.environ["UPLOADS_BUCKET"], Key=upload_key)[
+            "Body"
+        ].read()
+        result = review_spine.run_review(
+            docx_bytes,
+            bundle,
+            client,
+            review_id=review_id,
+            toaster_guidance=event.get("toaster_guidance") or "",
+            notes_mode=event.get("notes_mode") or "external",
+            markup_intensity=event.get("markup_intensity") or "medium",
+            instructions_text=event.get("instructions_text") or "",
+            attempt_diagnostic_write=make_attempt_diagnostic_write(review_id, s3_client),
+            # TODO #240: pass `reserve_floor_spend` and settle actual cost --
+            # spend parity with pipeline_runner.run_real_pipeline. Out of
+            # scope here; today's AWS behaviour (persist settles at $0) is
+            # unchanged.
+            reserve_floor_spend=None,
+        )
+        output_key = pipeline_runner._write_real_output(review_id, result, s3_client)
+        analysis_key = pipeline_runner._write_real_analysis(review_id, result, s3_client)
+    except Exception as exc:  # noqa: BLE001 - fail closed, never echo the exception
+        reason = pipeline_runner.classify_failure_reason(exc)
+        # Type name and token only: never the message (no substance in logs).
+        logger.error(
+            "review stage failed for %s: reason=%s exc_type=%s",
+            review_id,
+            reason,
+            type(exc).__name__,
+        )
+        if reason == pipeline_runner.FAILURE_REASON_UNCLASSIFIED:
+            raise ReviewStageError(f"review_stage_failed: {type(exc).__name__}") from None
+        return _error(review_id, event, reason)
+
+    if result.get("status") != "OK":
+        # An expected fail-closed result: no decision, the spine's reason
+        # token. The analysis artifact above is kept -- it is the evidence.
+        return _error(
+            review_id,
+            event,
+            result.get("reason") or pipeline_runner.FAILURE_REASON_UNCLASSIFIED,
+            analysis_s3_key=analysis_key,
+        )
+    if result.get("decision") == "REQUEST_CHANGE" and output_key is None:
+        return _error(review_id, event, REASON_REDLINE_NOT_PERSISTED, analysis_s3_key=analysis_key)
+    return _result(
+        review_id,
+        event,
+        decision=result.get("decision"),
+        reason=None,
+        output_s3_key=output_key,
+        analysis_s3_key=analysis_key,
+    )
+
+
+def handler(event: dict[str, Any], _context: Any = None) -> dict[str, Any]:
+    """Step Functions task entry point for the review stage."""
+    return run_review_stage(event, s3_client=_s3(), client=_build_model_client())

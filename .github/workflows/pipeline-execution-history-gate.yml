@@ -4,13 +4,14 @@
 # Runs on every PR or push to main that touches the pipeline Lambda handlers
 # or the state machine definition, so the "no document text/prompt text/
 # model output in Step Functions execution history" invariant stays enforced
-# by a REAL runtime check, not only the static source-regex in
-# tests/test_pipeline_stack.py check_b_stage_skeleton_mock_task.
+# by a REAL runtime check, not only the structural checks in
+# tests/test_pipeline_stack.py.
 #
 # See tests/test_pipeline_execution_history_scan.py for the full mechanism:
-# it actually executes the pipeline's stage chain (real
-# infra/lambda/mock_review/handler.py, same pass-through stub behavior as
-# the other stages), builds a GetExecutionHistory-shaped list of
+# it actually executes the pipeline's stage chain (the real
+# infra/lambda/review_stage/handler.py -- the real review chain over a fake
+# model and moto S3, issue #29 -- and the real redline handler, same
+# pass-through stub behavior as the other stages), builds a GetExecutionHistory-shaped list of
 # TaskStateEntered/TaskStateExited events carrying the real JSON that flowed
 # between stages, and scans every recorded input/output value for anything
 # that is not a pointer, hash, enum, or short fixed string.
@@ -25,7 +26,10 @@ on:
     paths:
       - 'infra/lambda/**'
       - 'infra/lib/nested/pipeline-stack.ts'
+      - 'backend/src/**'
+      - 'scripts/**'
       - 'tests/test_pipeline_execution_history_scan.py'
+      - 'tests/test_real_review_lambda.py'
       - '.github/workflows/pipeline-execution-history-gate.yml'
   push:
     branches:
@@ -33,7 +37,10 @@ on:
     paths:
       - 'infra/lambda/**'
       - 'infra/lib/nested/pipeline-stack.ts'
+      - 'backend/src/**'
+      - 'scripts/**'
       - 'tests/test_pipeline_execution_history_scan.py'
+      - 'tests/test_real_review_lambda.py'
 
 jobs:
   pipeline-execution-history-gate:
@@ -63,10 +70,16 @@ jobs:
         run: npm install
         working-directory: infra
 
+      # Issue #29: the scan now runs the REAL review stage (the review chain
+      # over a fake model, moto S3), so it needs the backend's runtime
+      # dependencies and the test dependencies (moto, pytest helpers).
+      - name: Install Python dependencies
+        run: pip install -r backend/requirements.txt -r requirements-dev.txt
+
       - name: Run execution-history substance scan (runtime check)
         run: python3 tests/test_pipeline_execution_history_scan.py
-        # Executes the real mock_review Lambda handler plus the other
-        # stages' pass-through stub behavior end-to-end, and asserts no
+        # Executes the real review_stage and redline Lambda handlers plus the
+        # other stages' pass-through stub behavior end-to-end, and asserts no
         # recorded state input/output JSON contains document text, prompt
         # text, retrieved-precedent text, or model output -- only pointers,
         # hashes, enums, and short fixed strings. See
@@ -75,7 +88,7 @@ jobs:
 
       - name: Run async review pipeline structural gate (regression guard)
         run: python3 tests/test_pipeline_stack.py
-        # The existing static regex check (issue #59) is not weakened or
-        # removed by this gate -- it runs alongside the real runtime scan
-        # above so both stay green together.
+        # The structural check (issue #59) is not weakened or removed by
+        # this gate -- it runs alongside the real runtime scan above so both
+        # stay green together.
         # See: issue #59
