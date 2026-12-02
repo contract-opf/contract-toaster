@@ -132,6 +132,58 @@ def test_a_replacement_across_the_join_is_still_refused() -> None:
     assert _reasons(result) == ["spans_physical_paragraph"], _reasons(result)
 
 
+def _compile_with_insert(delete_start: int, delete_end: int, insert_at: int) -> dict[str, Any]:
+    """Delete under I1 over [delete_start, delete_end) and an insertion under
+    a DIFFERENT issue I2 at `insert_at`, in the S02 block."""
+    docx, block_map, block_id, block = _doc_and_block(off.S02)
+    text = block["text"]
+    marks = sorted({delete_start, delete_end, insert_at})
+    segments: list[dict[str, Any]] = []
+    cursor = 0
+    for point in marks:
+        if point > cursor and not (delete_start <= cursor < delete_end):
+            segments.append({"op": "keep", "text": text[cursor:point]})
+        if point == insert_at:
+            segments.append({"op": "insert", "text": "Mutual wording.", "issue_key": "I2"})
+        if point == delete_start:
+            segments.append(
+                {"op": "delete", "text": text[delete_start:delete_end], "issue_key": "I1"}
+            )
+        cursor = max(cursor, point)
+        if point == delete_start:
+            cursor = delete_end
+    if cursor < len(text):
+        segments.append({"op": "keep", "text": text[cursor:]})
+    proven = bt.validate_block_patches(
+        [{"block_id": block_id, "segments": segments}], [], block_map
+    )
+    assert proven["status"] == "proven", proven
+    return rba.apply_block_transcript(docx, proven, author=AUTHOR, timestamp_iso=STAMP)
+
+
+def _assert_insert_lands_and_strike_stays_refused(result: dict[str, Any]) -> None:
+    assert _reasons(result) == ["spans_physical_paragraph"], _reasons(result)
+    assert [a["issue_key"] for a in result["applied"]] == ["I2"], result["applied"]
+    assert result.get("docx_bytes"), "the insertion must still be delivered in a document"
+
+
+def test_an_insertion_at_the_paragraph_start_keeps_the_trailing_strike_refused() -> None:
+    start, end = _mutuality_span()
+    _assert_insert_lands_and_strike_stays_refused(_compile_with_insert(start, end + 1, start))
+
+
+def test_an_insertion_at_the_paragraph_end_keeps_the_leading_strike_refused() -> None:
+    start, end = _mutuality_span()
+    _assert_insert_lands_and_strike_stays_refused(_compile_with_insert(start - 1, end, end))
+
+
+def test_an_insertion_in_another_paragraph_does_not_block_the_trim() -> None:
+    start, end = _mutuality_span()
+    result = _compile_with_insert(start, end + 1, 0)
+    assert not _reasons(result), _reasons(result)
+    assert sorted(a["issue_key"] for a in result["applied"]) == ["I1", "I2"]
+
+
 def test_through_the_real_review_a_whole_paragraph_strike_is_delivered_not_error() -> None:
     """The smoke's S02 as the live models answered it: the right issue and a
     patch that strikes the one-way paragraph with its line break. Before the fix
@@ -156,6 +208,9 @@ TESTS = [
     test_two_whole_paragraphs_are_still_refused,
     test_a_paragraph_plus_the_join_and_one_more_character_is_still_refused,
     test_a_replacement_across_the_join_is_still_refused,
+    test_an_insertion_at_the_paragraph_start_keeps_the_trailing_strike_refused,
+    test_an_insertion_at_the_paragraph_end_keeps_the_leading_strike_refused,
+    test_an_insertion_in_another_paragraph_does_not_block_the_trim,
     test_through_the_real_review_a_whole_paragraph_strike_is_delivered_not_error,
 ]
 
