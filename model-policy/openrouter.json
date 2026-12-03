@@ -352,6 +352,24 @@
     "test tier is in docs/evaluation.md's live-smoke section. Counts of",
     "`selectable` entries in the passages above predate these two.",
     "",
+    "TEST ONLY (issue #24, 2026-12-02): optional per-entry `test_only: true`",
+    "marks a `selectable` model that is not a production choice: measured",
+    "BELOW the review-quality floor on the Legal-selected smoke subset",
+    "(docs/evaluation.md, \"The model floor\"), or a test-tier model by the",
+    "owner decision above. It stays selectable (live testing needs it) but",
+    "the admin picker labels it \"Test only\" in the option, the hint and the",
+    "card. Absent means a production choice. Carried by: Haiku 4.5 (below",
+    "the floor: wrong ACCEPTs and contract slips), Claude Sonnet 5 (below the",
+    "floor on its one pass: over-flagging and contract slips; one",
+    "stochastic pass, so an owner may lift it after a re-measurement), and",
+    "GPT-5.6 Luna (met the floor on the 2026-12-02 afternoon pass but missed",
+    "a case on a wrong ACCEPT that morning, and is test tier by the owner",
+    "decision above). The flag is about REVIEWS only: models.cover_note",
+    "still pins Sonnet 5 for cover-note drafting, which this did not measure.",
+    "The other entries are UNMEASURED, not cleared. No",
+    "default pin may carry it, and it must be a JSON boolean",
+    "(tests/lint-model-policy-consistency.py check_test_only_entries).",
+    "",
     "CACHE PRICING (issue #154): every entry that declares `prompt_caching:",
     "true` also declares `cache_write_input_rate_multiplier` and",
     "`cache_read_input_rate_multiplier`, as multiples of that SAME entry's",
@@ -506,7 +524,8 @@
       "context_length": 1000000,
       "reasoning_max_tokens": 0,
       "max_output_tokens": 128000,
-      "structured_outputs": false
+      "structured_outputs": false,
+      "test_only": true
     },
     {
       "model_id": "google/gemini-3.1-pro-preview",
@@ -553,7 +572,8 @@
       "structured_outputs": false,
       "prompt_caching": true,
       "cache_write_input_rate_multiplier": 1.25,
-      "cache_read_input_rate_multiplier": 0.1
+      "cache_read_input_rate_multiplier": 0.1,
+      "test_only": true
     },
     {
       "model_id": "openai/gpt-5.6-luna",
@@ -564,7 +584,8 @@
       "cost_per_million_output_usd": 1.2,
       "context_length": 1000000,
       "reasoning_max_tokens": 4000,
-      "structured_outputs": false
+      "structured_outputs": false,
+      "test_only": true
     }
   ]
 }

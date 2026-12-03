@@ -13,7 +13,7 @@
     }
   },
   "model_policy": {
-    "hash": "sha256:53d78f0de7786ee1a74e65c5efb05e2d59ec6ae0034e3813a3e64eb740f5793d",
+    "hash": "sha256:f20205725356c600d301f8ceb74a40710c9f3b94f89b5cccfd32dea5f4cf47c4",
     "path": "model-policy/openrouter.json"
   },
   "opf": {

@@ -112,7 +112,19 @@ export interface SelectableModel {
   cost_per_million_input_usd: number;
   cost_per_million_output_usd: number;
   context_length: number;
+  /**
+   * Issue #24: not a production choice -- measured below the review-quality
+   * floor (docs/evaluation.md, "The model floor"), or a designated test-tier
+   * model. Still selectable, for live testing; labelled "Test only" wherever
+   * it is offered, never presented as a production choice.
+   */
+  test_only?: boolean;
 }
+
+/** The label a test-only entry carries, in the option, the hint and the card. */
+export const TEST_ONLY_LABEL = 'Test only';
+const TEST_ONLY_HINT =
+  'Test only: not for production reviews (below the review-quality floor in our live check, or kept for testing). ';
 
 /**
  * The policy-pinned default for a role — priced separately, because the server
@@ -286,7 +298,7 @@ function ModelRoleField({
   const activeId = selectValue === '' ? defaultModel.model_id : selectValue;
   const chosen = catalogue.find((m) => m.model_id === activeId);
   const hint = chosen
-    ? `${chosen.tier} tier (relative capability, our assessment) — ${chosen.note}`
+    ? `${chosen.test_only === true ? TEST_ONLY_HINT : ''}${chosen.tier} tier (relative capability, our assessment) — ${chosen.note}`
     : `Keeping the model this deployment ships with (${defaultModel.model_id}).`;
 
   // The "running on" line sits OUTSIDE ct-field: ct-field wires its label to
@@ -315,6 +327,7 @@ function ModelRoleField({
             return (
               <option key={model.model_id} value={isDefault ? '' : model.model_id}>
                 {isDefault ? '✓ ' : ''}
+                {model.test_only === true ? `${TEST_ONLY_LABEL} · ` : ''}
                 {model.display_name}
                 {isDefault ? ' (default)' : ''} — {formatUsd(perReviewCostUsd(model, basis))} per
                 review · {model.tier} tier · {model.note}
@@ -348,7 +361,14 @@ function ModelRoleField({
             }}
           >
             <span style={{ fontWeight: 600, fontSize: 'var(--ct-text-sm)' }}>
-              {chosen.display_name}
+              {chosen.display_name}{' '}
+              {/* Inside the name, not a third flex child: the row is
+                  space-between, so a third child would float mid-row. */}
+              {chosen.test_only === true && (
+                <CtChip variant="danger" data-testid={`admin-model-${role}-test-only`}>
+                  {TEST_ONLY_LABEL}
+                </CtChip>
+              )}
             </span>
             <CtChip
               variant={
