@@ -1495,6 +1495,13 @@ _CRITIC_TASKING_DUTIES_INTRO_V3_NO_DOCUMENT = _CRITIC_TASKING_DUTIES_INTRO_V3.re
 # top-level key than that block lists; that its edits are anchored to the
 # SAME block ids the document shows; and that `issue_id` in `critic_delta`
 # always names the FIRST REVIEWER's key, never one of the critic's own.
+#
+# Plus the leakage rule for the critic's audit `reason`s (issue #24): the
+# playbook JSON, rule ids included, is in the critic's system prompt, and
+# `dispositions[].reason` reaches the review's owner, so it is scanned on the
+# external ruleset. Live smoke S08/S09 ended `ERROR leakage_detected` when a
+# reason named a hard-rejection rule id. The instruction lives HERE, in
+# critic-only text, not in `OWN_WORDS_SUMMARY_RULE`, for the reason above.
 _CRITIC_TASKING_FINAL_RESULT_V3 = (
     "YOUR RESPONSE IS THE FINAL RESULT. It carries everything the first "
     "reviewer's did, written the same way the OUTPUT CONTRACT above "
@@ -1525,7 +1532,11 @@ _CRITIC_TASKING_FINAL_RESULT_V3 = (
     'or "decision" (record a DROP as a change of decision). '
     '"primary_value" is what the first reviewer had, read off its output; '
     '"critic_value" is yours. Every REVISE and every DROP needs one. '
-    "An empty array means you changed nothing."
+    "An empty array means you changed nothing.\n"
+    '- Every "reason", in "dispositions" and in "overrides", describes the '
+    "finding in the clause's own terms and points at it by its "
+    '"issue_id" or "section_ref". It never names a playbook rule id, and it '
+    "never quotes or paraphrases a playbook rule or its description."
 )
 
 
