@@ -285,8 +285,11 @@ def check_test_only_entries(openrouter_policy: dict) -> list[str]:
     Still selectable for live testing, labelled "Test only" in the
     admin picker, never a production choice. Two rules: the field is a JSON
     boolean when present (a string "false" would read as truthy in the UI),
-    and no default pin (`models.<role>`) may be test-only -- the model a
-    deployment ships with must be a production choice.
+    and no primary or critic default pin (`models.primary`, `models.critic`)
+    may be test-only -- the review models a deployment ships with must be a
+    production choice. `models.cover_note` is deliberately outside this rule:
+    it is not admin-selectable and its pin (Sonnet 5) was not measured on the
+    review floor, which the floor run scored the primary/critic roles against.
     """
     failures: list[str] = []
     test_only_ids: set[str] = set()

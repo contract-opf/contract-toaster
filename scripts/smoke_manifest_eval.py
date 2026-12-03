@@ -362,10 +362,16 @@ def redline_leak_hits(
     when the redline cannot be parsed."""
     if not redline_bytes:
         return []
-    shingles, readable = review_introduced_shingles(redline_bytes, input_bytes)
-    hits = _hits_for(shingles, playbook, allowed_by_label)
-    body, notes, _ = _view_text(redline_bytes)
+    body, notes, readable = _view_text(redline_bytes)
     in_body, in_notes, _ = _view_text(input_bytes)
+    # The per-topic restoration exemption covers the document BODY only (where
+    # a bounded edit's tracked insertion lands), never footnotes or comments.
+    hits = list(
+        dict.fromkeys(
+            _hits_for(_shingles(body) - _shingles(in_body), playbook, allowed_by_label)
+            + _hits_for(_shingles(notes) - _shingles(in_notes), playbook)
+        )
+    )
     redline_text = f"{body} {notes}".casefold()
     input_text = f"{in_body} {in_notes}".casefold()
     playbook_id = str(playbook.get("playbook", {}).get("id", "")).casefold()
@@ -711,10 +717,13 @@ def _bounded_edit_restorations(
     redline's tracked INSERTIONS carry. Restoring the standard wording is what a
     bounded edit is for, so those shingles are exempt for that one probe, never
     for any other (a flag-only topic's standard in an insertion still fails)."""
-    inserted = " ".join(c["inserted"] for c in redline_changes(result.get("redline_bytes")))
-    if not inserted.strip():
+    # Shingles per insertion, so two separate insertions never combine into a
+    # run that appears nowhere in the redline.
+    inserted_shingles: set[str] = set()
+    for change in redline_changes(result.get("redline_bytes")):
+        inserted_shingles |= _shingles(change["inserted"])
+    if not inserted_shingles:
         return {}
-    inserted_shingles = _shingles(inserted)
     exempt: dict[str, set[str]] = {}
     for topic in playbook.get("topics", []):
         mode = (topic.get("replacement_text") or {}).get("mode")
@@ -914,7 +923,6 @@ def score_case(
                 visible,
                 playbook,
                 allowed=_shingles(input_text) if input_text.strip() else frozenset(),
-                allowed_by_label=restorations,
             )
             + redline_leak_hits(
                 result.get("redline_bytes"),

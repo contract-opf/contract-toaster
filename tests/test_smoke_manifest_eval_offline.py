@@ -996,6 +996,13 @@ def test_a_bounded_edit_restoring_its_own_standard_is_not_a_leak() -> None:
     assert "no_playbook_text_in_output" in _score_s10(in_footnote)["failing_checks"]
     flag_only = _s10_result(redline_bytes=_tracked("old", scope["our_standard"]))
     assert "no_playbook_text_in_output" in _score_s10(flag_only)["failing_checks"]
+    # The insertion does not launder the same standard restated in a footnote
+    # (review of #222: the exemption once covered every channel).
+    both = _s10_result(redline_bytes=_tracked("old", term["our_standard"]))
+    both["findings"] = [
+        {**both["findings"][0], "external_rationale_for_footnote": term["our_standard"]}
+    ]
+    assert "no_playbook_text_in_output" in _score_s10(both)["failing_checks"]
 
 
 def test_an_error_run_reports_no_result_not_missed() -> None:
