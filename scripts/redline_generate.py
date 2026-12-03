@@ -77,6 +77,7 @@ produces. No live Bedrock, no network.
 from __future__ import annotations
 
 import io
+import logging
 import posixpath
 import sys
 import xml.etree.ElementTree as ET
@@ -102,6 +103,8 @@ import ooxml_util  # noqa: E402
 import replacement_text_enforcement as _rte  # noqa: E402
 import text_fold  # noqa: E402
 import upload_validation  # noqa: E402
+
+_LOG = logging.getLogger(__name__)
 
 # NOTE (issue #626): `scripts/redline_block_apply.py` is NOT imported here.
 # That module imports THIS one (it reuses `verify_docx_round_trip` and the
@@ -2589,6 +2592,23 @@ def generate_redline_from_blocks(
         # attempted-and-refused batch ended `ERROR` /
         # `block_edits_not_applied` here, and a never-attempted one ended
         # `ERROR` / `redline_not_persisted` in the runner (#584).
+        #
+        # Operator signal (review of #225): when edits WERE attempted and all
+        # were refused, a systemic compiler fault (e.g. lost paragraph
+        # identity) would now look like a finished flag-only review. Log the
+        # refusal reason tokens -- never substance -- so it stays visible.
+        refused_reasons = sorted(
+            {
+                str(failure.get("reason"))
+                for failures in (*changeset_failures.values(), *edit_failures.values())
+                for failure in failures
+            }
+        )
+        if refused_reasons:
+            _LOG.warning(
+                "flags-only delivery after every attempted edit was refused: reasons=%s",
+                ",".join(refused_reasons),
+            )
         return {
             "status": "OK",
             "decision": "REQUEST_CHANGE",

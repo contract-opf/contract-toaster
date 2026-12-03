@@ -385,6 +385,56 @@ class TestFailuresMapToErrorReasons(unittest.TestCase):
             self.assertEqual(analysis["reason"], result["reason"])
             _assert_pointer_only(self, result)
 
+    def _canned_request_change(self, **extra: Any) -> dict[str, Any]:
+        return {
+            "status": "OK",
+            "decision": "REQUEST_CHANGE",
+            "summary": "canned",
+            "findings": [],
+            "analysis_report": {"changes_not_applied": []},
+            **extra,
+        }
+
+    def test_flags_only_request_change_completes_with_no_document(self) -> None:
+        """Owner decision 2026-12-02 (issue #24), the Lambda side of the
+        runner's `request_change_redline_missing`: a REQUEST_CHANGE the spine
+        marked flags-only (no redline produced) is delivered with its
+        decision and no output key, not ERROR redline_not_persisted."""
+        canned = self._canned_request_change(
+            **{handler_mod.pipeline_runner.redline_generate.FLAGS_ONLY_KEY: True}
+        )
+        with _Harness(real_review._canonical_planted_draft()) as h:
+            with mock.patch.object(handler_mod.review_spine, "run_review", return_value=canned):
+                result = handler_mod.run_review_stage(
+                    _event("synthetic-generic"), s3_client=h.s3, client=None
+                )
+            self.assertEqual(result["decision"], "REQUEST_CHANGE", result)
+            self.assertIsNone(result["reason"], result)
+            self.assertIsNone(result["output_s3_key"], result)
+            self.assertNotIn(f"outputs/{REVIEW_ID}/out.docx", h.output_keys())
+
+    def test_produced_redline_not_persisted_stays_an_error(self) -> None:
+        """What #584 still protects: a REQUEST_CHANGE that carries redline
+        bytes but leaves no persisted object is ERROR redline_not_persisted,
+        even if a flags-only marker were present."""
+        canned = self._canned_request_change(
+            redline_bytes=b"PK-not-written",
+            **{handler_mod.pipeline_runner.redline_generate.FLAGS_ONLY_KEY: True},
+        )
+        with _Harness(real_review._canonical_planted_draft()) as h:
+            with (
+                mock.patch.object(handler_mod.review_spine, "run_review", return_value=canned),
+                mock.patch.object(
+                    handler_mod.pipeline_runner, "_write_real_output", return_value=None
+                ),
+            ):
+                result = handler_mod.run_review_stage(
+                    _event("synthetic-generic"), s3_client=h.s3, client=None
+                )
+            self.assertIsNone(result["decision"], result)
+            self.assertEqual(result["reason"], handler_mod.REASON_REDLINE_NOT_PERSISTED)
+            self.assertIsNone(result["output_s3_key"], result)
+
     def test_unclassifiable_exception_is_reraised_sanitized(self) -> None:
         secret = "SECRET-CLAUSE-TEXT-IN-EXCEPTION"
         client = _RaisingClient(ValueError(secret))

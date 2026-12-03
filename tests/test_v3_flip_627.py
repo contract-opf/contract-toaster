@@ -1445,7 +1445,7 @@ def test_a_colliding_critic_key_does_not_misattribute_the_delivered_redline(
     if by_topic.get("governing-law-and-venue", {}).get("proposed_replacement_text"):
         failures.append(
             "[13e] the critic-added issue (which authored no edit at all) was handed the "
-            f"primary's derived replacement text: {by_topic['governing-law']!r}"
+            f"primary's derived replacement text: {by_topic['governing-law-and-venue']!r}"
         )
 
     # The counterparty-facing footnote on the term edit explains the TERM,

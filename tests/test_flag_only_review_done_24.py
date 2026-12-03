@@ -91,7 +91,11 @@ class FlagOnlyReviewIsComplete(unittest.TestCase):
         """The smoke's S02 shape: the only edit is a strike the compiler
         refuses. It used to end ERROR / block_edits_not_applied."""
         primary = off._response([off._issue(off.TOPIC_SCOPE)], [_two_paragraph_strike(off.S02)])
-        report = self.assert_complete_flag_only(_review(off.S02, primary))
+        with self.assertLogs("redline_generate", level="WARNING") as logs:
+            report = self.assert_complete_flag_only(_review(off.S02, primary))
+        # Operator signal (review of #225): reason tokens only, never substance.
+        self.assertEqual(len(logs.output), 1, logs.output)
+        self.assertIn(redline_block_apply.REASON_SPANS_PHYSICAL_PARAGRAPH, logs.output[0])
         self.assertEqual(report["report_type"], "analysis_report")
         self.assertEqual(
             [row["reason"] for row in report["changes_not_applied"]],

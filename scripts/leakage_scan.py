@@ -658,8 +658,10 @@ _FIELD_CHANNELS: dict[str, str] = {
     # download gate never read it, and since issue #140 the internal
     # footnotes render `overrides` instead of this deprecated array. It is
     # still scanned, so the never-acceptable set (system-prompt leakage,
-    # excessive precedent quotation) still blocks it; only playbook wording,
-    # precedent ids and strategy phrasing are permitted. Its `section_ref`
+    # excessive precedent quotation) still blocks it. Everything the
+    # internal channel permits is permitted here: playbook wording, precedent
+    # ids, strategy phrasing, and past counterparty names (check 3 is
+    # external-only) -- the same audience as the internal footnotes. Its `section_ref`
     # below stays external.
     "critic_delta.rationale_objections.objection": CHANNEL_INTERNAL,
     # Issue #132: the critic delta's locators, which name the section in
