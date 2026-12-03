@@ -612,7 +612,11 @@ class TestScanAllProseFields(unittest.TestCase):
                 "rationale_objections": [
                     {
                         "section_ref": "8",
-                        "objection": f"The primary's reasoning ignores {HARD_REJECTION_RULE_ID}.",
+                        # Owner decision 2026-12-02 (issue #24): this field
+                        # is scanned on the internal ruleset, so the plant is
+                        # from the never-acceptable set (a rule id alone
+                        # would now pass).
+                        "objection": f"The primary's reasoning ignores it. {SYSTEM_PROMPT_FRAGMENT}",
                     }
                 ],
             },

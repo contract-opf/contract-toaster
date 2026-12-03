@@ -407,7 +407,10 @@ def run_review_stage(
             analysis_s3_key=analysis_key,
             model_calls_made=counting.invocations,
         )
-    if result.get("decision") == "REQUEST_CHANGE" and output_key is None:
+    # Issue #584, narrowed by the owner decision of 2026-12-02 (issue #24): a
+    # flag-only REQUEST_CHANGE that produced no redline completes with no
+    # document; a produced redline that was not persisted is still an error.
+    if pipeline_runner.request_change_redline_missing(result, output_key):
         return _error(
             review_id,
             event,

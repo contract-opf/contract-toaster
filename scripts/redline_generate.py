@@ -45,7 +45,9 @@ other module in this pipeline (`redline_block_apply.py`, `leakage_scan.py`,
 4. **No document is produced on this path.** `status="OK"` with
    `docx_bytes=None`: nothing was attempted against the uploaded document,
    so this is a clean outcome, not a failure (issue #585 finding 1 -- the
-   report is a `"flag_only_report"`, never an apply-failure report).
+   report is a `"flag_only_report"`, never an apply-failure report). It
+   carries `FLAGS_ONLY_KEY`, and the runner delivers it `DONE` with no
+   document (owner decision 2026-12-02, issue #24).
 5. **Every issue still reaches the attorney** through the ordinary
    `findings` list the caller (`scripts/review_spine.py::run_review`)
    surfaces, independently of this artifact.
@@ -138,6 +140,38 @@ def output_withheld(result: dict[str, Any]) -> bool:
     """True when `result` came from a gate whose output must not be surfaced
     in any form (see `OUTPUT_WITHHELD_KEY`)."""
     return bool(result.get(OUTPUT_WITHHELD_KEY))
+
+
+# Owner decision 2026-12-02 (issue #24): a correct flag-only review is
+# delivered as complete. Set (always `True`) on exactly the `status="OK"`,
+# `decision="REQUEST_CHANGE"`, `docx_bytes=None` results that have no
+# redline BECAUSE every issue is flag-only -- deliberately (no edit
+# proposed: `replacement_text.mode` `none`, a demoted retry, a ledger entry
+# with no standard language) or because its edit could not be applied (a
+# compile refusal, a pen-rule refusal of its derived text, a rolled-back
+# change set). Each such issue is listed in `analysis_report
+# .changes_not_applied` for the attorney. It is what lets the runner tell
+# this result from a redline that was produced and then lost (#584's
+# `redline_not_persisted`, which stands); it is never set on a result whose
+# compiled document a gate withheld. Read through `flags_only`; never
+# persisted.
+FLAGS_ONLY_KEY = "flags_only_review"
+
+
+#: Per-edit compile reasons that are not about the edit at all: the
+#: assembled redline failed its round trip, or the document does not
+#: normalize. Restated from `redline_block_apply` (this module cannot import
+#: it at module level -- see the NOTE on the import cycle below);
+#: `tests/test_flag_only_review_done_24.py` pins them equal.
+_PRODUCED_REDLINE_FAILURE_REASONS = frozenset(
+    {"round_trip_verification_failed", "document_not_normalizable"}
+)
+
+
+def flags_only(result: dict[str, Any]) -> bool:
+    """True when `result` is a REQUEST_CHANGE with no redline because every
+    issue is flag-only or unappliable (see `FLAGS_ONLY_KEY`)."""
+    return bool(result.get(FLAGS_ONLY_KEY))
 
 
 # Issue #585 finding 1 (review round 2): the umbrella reason for a batch
@@ -1082,7 +1116,9 @@ def generate_redline(
             _build_analysis_report(flag_only, has_attempted_failure=False) if flag_only else None
         ),
         "verdict_summary": reconciled_result.get("verdict_summary"),
-        **({"flag_only": flag_only} if flag_only else {}),
+        # Owner decision 2026-12-02 (issue #24): a flag-only review is a
+        # complete one -- but only with an issue to flag.
+        **({"flag_only": flag_only, FLAGS_ONLY_KEY: True} if flag_only else {}),
     }
 
 
@@ -2092,6 +2128,13 @@ def generate_redline_from_blocks(
     and, on a result that delivers a document, `DELIVERED_ISSUE_KEYS_KEY`:
     the issue keys whose edits it carries (issue #147; read through
     `delivered_issue_keys`). Never raises for any gate.
+
+    When NO edit lands -- every issue flag-only, or every attempted edit
+    refused -- and no compiled document was withheld, the result is
+    `status="OK"`, `docx_bytes=None` and `FLAGS_ONLY_KEY` (owner decision
+    2026-12-02, issue #24): a complete flag-only review, its issues listed
+    in `analysis_report.changes_not_applied`. `REASON_BLOCK_EDITS_NOT_APPLIED`
+    is left for a compiled document a gate withheld (the issue #165 guard).
     """
     # Local import: see the module-level NOTE about the redline_generate <->
     # redline_block_apply cycle.
@@ -2399,7 +2442,11 @@ def generate_redline_from_blocks(
     # -- with nothing inserted at all, none of it landed. In a notes mode
     # with internal content that is never delivered silently: the review
     # fails closed below (`ERROR` / `block_edits_not_applied`), the ledger
-    # record still naming the rule.
+    # record still naming the rule. A redline WAS produced here and is
+    # withheld, so this stays an error under the owner decision of
+    # 2026-12-02 (issue #24), which delivers only a review that produced no
+    # redline at all.
+    withheld_compiled_document = False
     if (
         docx_bytes is not None
         and _notes_mode_includes_internal_content(notes_mode)
@@ -2411,6 +2458,7 @@ def generate_redline_from_blocks(
         )
     ):
         docx_bytes = None
+        withheld_compiled_document = True
 
     if docx_bytes is not None and _notes_mode_includes_internal_content(notes_mode):
         # Marker only: no patches, no footnote texts (issue #626 --
@@ -2516,22 +2564,56 @@ def generate_redline_from_blocks(
             ),
         }
 
-    if not attempted:
-        # Nothing was ever attempted against the document -- every issue is
-        # deliberately flag-only. A clean OK with no document, exactly like
-        # the quote path's "no patches to attempt" branch.
+    # A compile whose ASSEMBLED package failed the compiler's own round trip
+    # reports every edit back as refused with `round_trip_verification_failed`
+    # (`redline_block_apply.apply_block_transcript`): that is a redline that
+    # WAS produced and failed, not an edit that could not be applied -- as is
+    # a document the compiler cannot normalize at all. Neither is a
+    # flag-only review; both stay `ERROR` / `block_edits_not_applied`.
+    if any(
+        failure.get("reason") in _PRODUCED_REDLINE_FAILURE_REASONS
+        for failures in (*changeset_failures.values(), *edit_failures.values())
+        for failure in failures
+    ):
+        withheld_compiled_document = True
+
+    if not withheld_compiled_document and all_flag_only:
+        # No redline, and none was produced: every issue is flag-only --
+        # nothing was ever attempted against the document (`attempted` is
+        # False), or every edit attempted was refused (a compile failure, a
+        # pen-rule refusal, a rolled-back change set). Owner decision
+        # 2026-12-02 (issue #24): that is a complete review, not an error.
+        # Every issue is listed in `analysis_report.changes_not_applied` with
+        # its own reason -- the report a partial delivery already carries --
+        # and the runner delivers it `DONE` with no document. Before it, an
+        # attempted-and-refused batch ended `ERROR` /
+        # `block_edits_not_applied` here, and a never-attempted one ended
+        # `ERROR` / `redline_not_persisted` in the runner (#584).
         return {
             "status": "OK",
             "decision": "REQUEST_CHANGE",
             "docx_bytes": None,
             "analysis_report": analysis_report,
             "verdict_summary": verdict_summary,
-            **({"flag_only": all_flag_only} if all_flag_only else {}),
+            "flag_only": all_flag_only,
+            FLAGS_ONLY_KEY: True,
         }
 
-    # Something was tried and none of it landed -- or, issue #165, a refused
-    # ledger insertion's note had no insertion left to ride on -- so a human
-    # needs to see why. No "decision" key: a SYSTEM status is never a legal
+    if not attempted:
+        # Nothing attempted and no issue to flag: a clean OK with no
+        # document, exactly like the quote path's empty-issues branch. The
+        # runner still refuses a REQUEST_CHANGE that delivers nothing (#584).
+        return {
+            "status": "OK",
+            "decision": "REQUEST_CHANGE",
+            "docx_bytes": None,
+            "analysis_report": analysis_report,
+            "verdict_summary": verdict_summary,
+        }
+
+    # A compiled document was withheld -- issue #165: a refused ledger
+    # insertion's note had no insertion left to ride on -- so a human needs
+    # to see why. No "decision" key: a SYSTEM status is never a legal
     # decision.
     return {
         "status": STATUS_ERROR,

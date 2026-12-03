@@ -259,14 +259,31 @@ class TestInProcessRunnerWritesError(unittest.TestCase):
         self.assertEqual(row.get("leakage_field_name"), "external_rationale_for_footnote")
 
     def test_redline_not_persisted(self) -> None:
+        # Owner decision 2026-12-02 (issue #24): a flag-only review produces
+        # no redline and now completes DONE (`test_flag_only_review_is_done`
+        # below), so `redline_not_persisted` is reached only by a redline that
+        # WAS produced and is not in object storage -- simulated by the
+        # output writer persisting nothing.
+        planted = dts._build_draft_docx({"sec-8": dts._SEC8_DRAFT_TEXT})
+        with patch.object(pr, "_write_real_output", return_value=None):
+            row = _run_pipeline(planted, [dts._primary_request_change_response(planted)])
+        self.assert_error_row(row, "redline_not_persisted")
+        self.assertEqual(row.get("failing_stage"), "persist_result")
+
+    def test_flag_only_review_is_done(self) -> None:
         # Two identical responses: the empty edit is a pen-rules violation that
         # spends one retry before demoting to flag-only (see the #584 case).
+        # Owner decision 2026-12-02 (issue #24): DONE, decision kept, no
+        # output and no reason -- this used to be `redline_not_persisted`.
         flag_only = _flag_only_primary_response()
         row = _run_pipeline(
             dts._build_draft_docx({"sec-8": dts._SEC8_DRAFT_TEXT}), [flag_only, flag_only]
         )
-        self.assert_error_row(row, "redline_not_persisted")
-        self.assertEqual(row.get("failing_stage"), "persist_result")
+        self.assertEqual(row["status"], "DONE", row)
+        self.assertEqual(row.get("decision"), "REQUEST_CHANGE")
+        self.assertNotIn("reason", row)
+        self.assertNotIn("output_s3_key", row)
+        self.assertNotIn("failing_stage", row)
 
 
 # ---------------------------------------------------------------------------

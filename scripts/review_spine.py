@@ -1310,8 +1310,23 @@ def run_review(
             )
         )
 
+    # Owner decision 2026-12-02 (issue #24): an issue citing a topic id the
+    # active playbook does not have is an invalid model answer, rejected
+    # inside each pass's bounded retry like any other contract violation.
+    # One vocabulary for both passes, from the same playbook (and, for an OPF
+    # review, the same document) they were prompted with. An empty set would
+    # refuse every issue, which says the playbook carries no ids rather than
+    # that the model invented one, so it leaves the check off.
+    topic_vocabulary = (
+        primary_review_pass.known_topic_ids(
+            playbook, opf_doc=dossier_opf_doc, floor_invariants=floor_invariants
+        )
+        or None
+    )
+
     report_progress(PROGRESS_PRIMARY_PASS)
     primary_result = primary_review_pass.run_primary_pass(
+        known_topic_ids=topic_vocabulary,
         cancel_checkpoint=cancel_checkpoint,
         notes_mode=notes_mode,
         markup_intensity=markup_intensity,
@@ -1382,6 +1397,7 @@ def run_review(
     # above and this call never happens.
     report_progress(PROGRESS_CRITIC_PASS)
     critic_result = critic_review_pass.run_critic_pass(
+        known_topic_ids=topic_vocabulary,
         cancel_checkpoint=cancel_checkpoint,
         notes_mode=notes_mode,
         markup_intensity=markup_intensity,
@@ -1756,6 +1772,17 @@ def run_review(
         # never drift from what stage 1 actually accepted. Absent, never a
         # null placeholder, when there was nothing to accept.
         **({"normalization_notes": normalization_notes} if normalization_notes else {}),
+        # Owner decision 2026-12-02 (issue #24): a REQUEST_CHANGE with no
+        # redline because every issue is flag-only or unappliable is a
+        # complete review. The runner reads this to deliver it `DONE` with no
+        # document instead of failing it as `redline_not_persisted` (#584),
+        # which still covers a redline that was produced and then not
+        # persisted. In-process only; absent, never `False`, otherwise.
+        **(
+            {redline_generate.FLAGS_ONLY_KEY: True}
+            if redline_generate.flags_only(redline_result)
+            else {}
+        ),
         # Issue #514: response-side model provenance, per pass, surfaced so
         # the runner can stamp the review row next to the REQUESTED ids it
         # already records. Absent keys, never null placeholders -- a client

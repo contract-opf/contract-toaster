@@ -187,7 +187,7 @@ def test_critic_added_issue_appended_with_attribution(failures: list[str]) -> No
         failures.append(
             f"[2b] Critic-added issue must carry provenance='critic-added'; got {added['provenance']!r}"
         )
-    if added["playbook_topic_id"] != "non-exclusive-arrangement":
+    if added["playbook_topic_id"] != "exclusivity":
         failures.append(f"[2c] Unexpected critic-added issue content: {added!r}")
 
     if result["critic_delta"] is None:

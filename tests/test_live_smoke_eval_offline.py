@@ -169,7 +169,7 @@ def _request_change_response(verdict_summary: str) -> str:
                     ),
                     "decision": "REQUEST_CHANGE",
                     "external_rationale_for_footnote": "Standard liability cap applies.",
-                    "playbook_topic_id": "limitation-of-liability",
+                    "playbook_topic_id": "nda-term-survival",
                     "internal_precedent_citation": None,
                     "provenance": "model",
                     "replacement_scope_note": (

@@ -90,9 +90,10 @@ is therefore counted flag-only everywhere -- the record, `verdict_summary`,
 the receipt -- and, in a notes mode with internal content, its hosted
 internal note says it was not inserted
 (`redline_generate._ledger_flag_only_notes`). When the refused insertion was
-the review's only edit there is no document to carry the assertion: the
-review ends `ERROR` / `block_edits_not_applied`, never `DONE` (a
-REQUEST_CHANGE with no delivered document is never `DONE`, #584).
+the review's only edit no redline is produced: since the owner decision of
+2026-12-02 (issue #24) the review completes `DONE` / `REQUEST_CHANGE` as a
+flag-only review, the refused insertion listed in `changes_not_applied`
+(before it, `ERROR` / `block_edits_not_applied` under #584).
 
 A wholly deleted clause therefore cannot vanish from a review because
 neither model noticed it: the critic must dispose of every entry explicitly

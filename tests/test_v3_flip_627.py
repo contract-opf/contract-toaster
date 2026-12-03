@@ -1034,7 +1034,7 @@ def _full_pipeline_response(block_map: dict) -> str:
                     "counterparty_change_summary": "The fee exceeds your standard rate.",
                     "decision": "REQUEST_CHANGE",
                     "external_rationale_for_footnote": "The standard fee is lower.",
-                    "playbook_topic_id": "fee-cap",
+                    "playbook_topic_id": "payment-and-remuneration",
                     "internal_precedent_citation": None,
                 },
                 {
@@ -1044,7 +1044,7 @@ def _full_pipeline_response(block_map: dict) -> str:
                     "counterparty_change_summary": "Electronic notice is not permitted at all.",
                     "decision": "REQUEST_CHANGE",
                     "external_rationale_for_footnote": "Electronic notice must be available.",
-                    "playbook_topic_id": "notice-method",
+                    "playbook_topic_id": "notices",
                     "internal_precedent_citation": None,
                     "replacement_scope_note": "The provision is absent, so it is supplied whole.",
                 },
@@ -1220,7 +1220,7 @@ def _critic_result_dropping_and_adding(
                 "counterparty_change_summary": "The forum was moved.",
                 "decision": "REQUEST_CHANGE",
                 "external_rationale_for_footnote": "The forum must stay in your state.",
-                "playbook_topic_id": "governing-law",
+                "playbook_topic_id": "governing-law-and-venue",
                 "internal_precedent_citation": None,
                 "provenance": "critic-added",
             }
@@ -1261,7 +1261,7 @@ def test_a_retained_hard_rejection_cannot_take_a_critic_issues_key(
     if "term-length" not in by_topic:
         failures.append(f"[11b] the dropped hard rejection was not retained: {keys!r}")
         return
-    if by_topic.get("governing-law", {}).get("issue_key") != "I1":
+    if by_topic.get("governing-law-and-venue", {}).get("issue_key") != "I1":
         failures.append(
             "[11c] the CRITIC's key was moved instead of the retained issue's -- that "
             f"orphans every block_patches segment naming it: {keys!r}"
@@ -1380,7 +1380,7 @@ def _critic_restates_and_adds_an_issue(block_map: dict) -> str:
         "counterparty_change_summary": "The forum was moved.",
         "decision": "REQUEST_CHANGE",
         "external_rationale_for_footnote": "The forum must stay in your state.",
-        "playbook_topic_id": "governing-law",
+        "playbook_topic_id": "governing-law-and-venue",
         "internal_precedent_citation": None,
     }
     for issue in body["issues"]:
@@ -1442,7 +1442,7 @@ def test_a_colliding_critic_key_does_not_misattribute_the_delivered_redline(
             "[13d] the primary's derived replacement text did not land on the primary's "
             f"issue: {[(f.get('playbook_topic_id'), f.get('proposed_replacement_text')) for f in findings]!r}"
         )
-    if by_topic.get("governing-law", {}).get("proposed_replacement_text"):
+    if by_topic.get("governing-law-and-venue", {}).get("proposed_replacement_text"):
         failures.append(
             "[13e] the critic-added issue (which authored no edit at all) was handed the "
             f"primary's derived replacement text: {by_topic['governing-law']!r}"

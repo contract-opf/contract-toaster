@@ -250,7 +250,7 @@ def _primary_request_change_response() -> str:
                     "counterparty_change_summary": "Uncapped indemnity, no dollar limit stated.",
                     "decision": "REQUEST_CHANGE",
                     "external_rationale_for_footnote": "Indemnity must be capped.",
-                    "playbook_topic_id": "clause-indemnification",
+                    "playbook_topic_id": "clause.indemnification",
                     "internal_precedent_citation": None,
                     "provenance": "model",
                     "replacement_scope_note": (
@@ -770,7 +770,7 @@ class TestOpfPenRulesEnforcement(unittest.TestCase):
                             "counterparty_change_summary": "Uncapped indemnity.",
                             "decision": "REQUEST_CHANGE",
                             "external_rationale_for_footnote": "Indemnity must be capped.",
-                            "playbook_topic_id": "clause-indemnification",
+                            "playbook_topic_id": "clause.indemnification",
                             "internal_precedent_citation": None,
                             "provenance": "model",
                         }
@@ -820,8 +820,17 @@ class TestOpfPenRulesEnforcement(unittest.TestCase):
         # quote path already gives a REQUEST_CHANGE whose every patch failed.
         # The attorney still sees the finding and its reason; what changed is
         # that the run no longer reports itself DONE.
-        self.assertEqual(result["status"], "ERROR", result)
-        self.assertEqual(result.get("reason"), "block_edits_not_applied")
+        #
+        # Owner decision 2026-12-02 (issue #24) changed that outcome again,
+        # deliberately: a REQUEST_CHANGE whose every edit could not be
+        # applied produced no redline, so it is a complete flag-only review
+        # -- OK here, DONE in the runner -- with the refused edit listed for
+        # the attorney in `changes_not_applied` and no document.
+        self.assertEqual(result["status"], "OK", result)
+        self.assertEqual(result["decision"], "REQUEST_CHANGE")
+        self.assertIsNone(result.get("reason"))
+        self.assertIs(result.get("flags_only_review"), True)
+        self.assertEqual(result["analysis_report"]["reason"], "block_edits_not_applied")
         self.assertEqual(len(result["findings"]), 1, result["findings"])
         self.assertIsNone(result.get("redline_bytes"))
         not_applied = result["analysis_report"]["changes_not_applied"]

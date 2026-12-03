@@ -122,6 +122,7 @@ import model_output_schema  # noqa: E402
 import opf_prompt  # noqa: E402
 import playbook_registry  # noqa: E402
 import primary_review_pass  # noqa: E402
+import redline_generate  # noqa: E402
 import review_knowledge  # noqa: E402
 import review_spine  # noqa: E402
 
@@ -1330,6 +1331,30 @@ def _write_real_output(
     return output_key
 
 
+def request_change_redline_missing(result: dict[str, Any], output_s3_key: str | None) -> bool:
+    """Issue #584, as narrowed by the owner decision of 2026-12-02 (issue
+    #24): whether a REQUEST_CHANGE result must end `ERROR` /
+    `redline_not_persisted` because the document it should deliver is not
+    in object storage.
+
+    True for a REQUEST_CHANGE with no persisted object UNLESS the spine says
+    no redline was ever produced because every issue is flag-only or its
+    edit could not be applied (`redline_generate.FLAGS_ONLY_KEY`, carried
+    onto the result by `review_spine.run_review`) -- that review is
+    delivered `DONE` with its issues and no document, its unapplied edits
+    listed in `analysis_report.changes_not_applied`. A result that carries
+    redline bytes is never flags-only, so a redline produced and then not
+    persisted stays an error, which is what #584 protects. Shared by the
+    in-process runner below and the AWS review-stage Lambda, so the two
+    targets cannot drift.
+    """
+    if result.get("decision") != "REQUEST_CHANGE" or output_s3_key is not None:
+        return False
+    return not (
+        result.get(redline_generate.FLAGS_ONLY_KEY) is True and not result.get("redline_bytes")
+    )
+
+
 # Issue #416: the fields of `run_review`'s result that go into the persisted
 # analysis artifact. An explicit allowlist rather than "everything except
 # redline_bytes", so a future field added to the result cannot start being
@@ -2151,7 +2176,14 @@ def run_real_pipeline(
         # test_dts_pipeline_runner_real_review.py::
         # test_accept_reaches_done_with_no_output_object), and a
         # REQUEST_CHANGE that DID persist an object is unaffected too.
-        if result.get("decision") == "REQUEST_CHANGE" and output_s3_key is None:
+        #
+        # Owner decision 2026-12-02 (issue #24) narrows it, deliberately:
+        # the "nothing to attempt" branch above, and a batch whose every
+        # attempted edit was refused, are now a COMPLETE flag-only review --
+        # `DONE` / REQUEST_CHANGE with the issues listed for the attorney and
+        # no document (`request_change_redline_missing`). What stays an
+        # error is a redline that was produced and is not in object storage.
+        if request_change_redline_missing(result, output_s3_key):
             # Issue #95: this is a failure now (`ERROR` since issue #133),
             # and outcome.ts's own invariant is that a non-DONE status must
             # never carry a decision -- the stale REQUEST_CHANGE left on
