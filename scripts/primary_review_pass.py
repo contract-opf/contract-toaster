@@ -3494,6 +3494,79 @@ def _stamp_pipeline_envelope(
                 added.setdefault("provenance", "critic-added")
 
 
+def _unwrap_stringified_response(parsed: Any) -> Any:
+    """Issue #24 (live floor run, Claude Sonnet 5, 2026-12-02): on the forced
+    `submit_review` tool call the model sometimes sent its WHOLE response as a
+    JSON-encoded string under one invented argument name
+    (`{"review": "{\\"schema_version\\": ..., \\"decision\\": ...}"}`), a
+    transport-shape slip that failed `'decision' is a required property` and
+    cost a retry seven times across ten cases (five critic, two primary).
+
+    Narrow, like `_decode_stringified_critic_delta`: only a dict with EXACTLY
+    one key, which is not a top-level field of the contract, whose value is a
+    `str` that parses as JSON to an object carrying a `decision`. That object
+    is returned and then meets the full schema like any other response.
+    Anything else is returned unchanged, so the schema still rejects it."""
+    if not isinstance(parsed, dict) or len(parsed) != 1:
+        return parsed
+    ((key, value),) = parsed.items()
+    if key in _TOP_LEVEL_CONTRACT_FIELDS or not isinstance(value, str):
+        return parsed
+    try:
+        decoded = json.loads(value)
+    except (json.JSONDecodeError, ValueError):
+        return parsed
+    if isinstance(decoded, dict) and "decision" in decoded:
+        return decoded
+    return parsed
+
+
+#: The output contract's top-level keys. A one-key response keyed by one of
+#: these is a (wrong) response, never a wrapper, so it is not unwrapped.
+_TOP_LEVEL_CONTRACT_FIELDS = frozenset(
+    {
+        "schema_version",
+        "role",
+        "decision",
+        "confidence_state",
+        "confidence_band",
+        "issues",
+        "block_patches",
+        "block_ops",
+        "critic_delta",
+        "verdict_summary",
+    }
+)
+
+
+def _decode_stringified_critic_delta(parsed: Any) -> None:
+    """Issue #24 (live smoke, 2026-12-02): a model returned `critic_delta` as a
+    JSON-ENCODED STRING of the object rather than the object itself, a
+    transport-shape slip (the tool-call arguments double-encoded one member)
+    that failed `critic_delta/oneOf` and spent the retry budget on a review
+    whose content was otherwise well-formed.
+
+    Narrow on purpose, so the "never best-effort patch malformed JSON"
+    invariant still holds: only the top-level `critic_delta` key, only when its
+    value is a `str`, and only when that string parses as JSON to an OBJECT
+    (`dict`). The decoded object then meets the same strict schema check as
+    any other. Anything else -- a string that is not JSON, JSON that is not an
+    object, prose -- is left exactly as it was, so the schema still rejects it
+    (fail closed). Nothing is invented and nothing inside the object is
+    repaired."""
+    if not isinstance(parsed, dict):
+        return
+    value = parsed.get("critic_delta")
+    if not isinstance(value, str):
+        return
+    try:
+        decoded = json.loads(value)
+    except (json.JSONDecodeError, ValueError):
+        return
+    if isinstance(decoded, dict):
+        parsed["critic_delta"] = decoded
+
+
 def _denullify_unrepresentable_issue_fields(parsed: Any) -> None:
     """Strip a `null` or empty-string value back to ABSENT, on every
     Issue-shaped object (top-level ``issues`` and
@@ -4005,7 +4078,13 @@ def validate_model_response(
     schema forced to be nullable back to absent, the shape the full schema
     already treats identically. None of the four
     invents a `decision`, an `issues` list, or an issue's substantive keys
-    -- a response missing those still fails, unpatched. `issue_provenance` is the provenance stamped on this
+    -- a response missing those still fails, unpatched. Ahead of all of
+    them, two issue #24 decoders undo a double-encoding slip on the forced
+    tool call: `_unwrap_stringified_response` takes a whole response sent as
+    a string under one invented key, and `_decode_stringified_critic_delta`
+    a `critic_delta` sent as a string, each only when the string parses to
+    an object; the schema then judges the result as usual.
+    `issue_provenance` is the provenance stamped on this
     pass's own issues ("model" for the primary pass, "critic-added" for the
     critic pass).
 
@@ -4072,7 +4151,12 @@ def validate_model_response(
     # inverse of the stamping below. Never validated against the pass: the
     # pipeline knows which pass it ran, and a wrong or missing value is no
     # reason to buy a retry (issue #157's doubled bill).
+    # Issue #24: a whole response sent as a string under one invented key.
+    parsed = _unwrap_stringified_response(parsed)
     _mos.strip_model_facing_only_fields(parsed)
+    # Issue #24: BEFORE the envelope stamp, which walks
+    # `critic_delta.added_issues` only when `critic_delta` is a dict.
+    _decode_stringified_critic_delta(parsed)
     _stamp_pipeline_envelope(
         parsed,
         issue_provenance=issue_provenance,

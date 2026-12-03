@@ -248,6 +248,47 @@ describe('AdminModel — the model picker', () => {
     expect(cheap).toContain('$0.033');
   });
 
+  it('labels a test-only model "Test only" and no other (issue #24)', async () => {
+    const HAIKU = 'anthropic/claude-haiku-4.5';
+    stubFetch({
+      get: () => ({
+        status: 200,
+        body: selection({
+          selectable: [
+            ...CATALOGUE,
+            {
+              model_id: HAIKU,
+              display_name: 'Claude Haiku 4.5',
+              tier: 'Budget',
+              note: 'Test tier.',
+              cost_per_million_input_usd: 1,
+              cost_per_million_output_usd: 5,
+              context_length: 200000,
+              test_only: true,
+            },
+          ],
+          selected_primary_model_id: HAIKU,
+          effective_primary_model_id: HAIKU,
+          primary_source: 'admin',
+        }),
+      }),
+    });
+    render(<AdminModel />);
+
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
+    const primary = (await screen.findByTestId('admin-model-primary-select')) as HTMLSelectElement;
+    const labelled = optionTexts(primary).filter((t) => t.includes('Test only'));
+    expect(labelled).toHaveLength(1);
+    expect(labelled[0]).toContain('Test only · Claude Haiku 4.5');
+    // The chosen card says so too, and the field hint says why.
+    expect(await screen.findByTestId('admin-model-primary-test-only')).toHaveTextContent(
+      'Test only',
+    );
+    expect(document.body.textContent).toContain('below the review-quality floor');
+    // The critic, on a production model, carries no such label.
+    expect(screen.queryByTestId('admin-model-critic-test-only')).toBeNull();
+  });
+
   it('prices the same model differently for the critic pass', async () => {
     stubFetch({ get: () => ({ status: 200, body: selection() }) });
     render(<AdminModel />);

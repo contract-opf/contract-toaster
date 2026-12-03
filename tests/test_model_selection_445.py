@@ -1151,6 +1151,46 @@ class TestConsistencyLintScope(unittest.TestCase):
         openrouter = lint.load_json(lint.OPENROUTER_POLICY_PATH)
         self.assertEqual(lint.check_defaults_are_selectable(openrouter), [])
 
+    def test_test_only_entries_on_the_real_policy(self):
+        """(issue #24) The on-disk policy marks its non-production models
+        `test_only`, as booleans, and never a default."""
+        lint = self._lint_module()
+        openrouter = lint.load_json(lint.OPENROUTER_POLICY_PATH)
+        self.assertEqual(lint.check_test_only_entries(openrouter), [])
+        test_only = {e["model_id"] for e in openrouter["selectable"] if e.get("test_only")}
+        self.assertTrue(test_only, "the floor run marked at least one entry test-only")
+        defaults = {openrouter["models"][r]["model_id"] for r in ("primary", "critic")}
+        self.assertFalse(test_only & defaults)
+        # The serialiser hands the field to the admin picker unchanged.
+        served = {e["model_id"]: e for e in model_client.openrouter_selectable_models(openrouter)}
+        for model_id in test_only:
+            self.assertIs(served[model_id]["test_only"], True)
+
+    def test_test_only_check_fires_on_a_bad_fixture(self):
+        """(issue #24) Positive controls: a non-boolean flag, and a default pin
+        marked test-only, each fail the gate, and main() is wired to it."""
+        lint = self._lint_module()
+        openrouter = lint.load_json(lint.OPENROUTER_POLICY_PATH)
+        primary_id = openrouter["models"]["primary"]["model_id"]
+        for entry in openrouter["selectable"]:
+            if entry["model_id"] == primary_id:
+                entry["test_only"] = True
+            elif "test_only" in entry:
+                entry["test_only"] = "false"
+        failures = lint.check_test_only_entries(openrouter)
+        self.assertTrue(any("non-boolean" in msg for msg in failures), failures)
+        self.assertTrue(any("models.primary" in msg for msg in failures), failures)
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = Path(tmp) / "openrouter.json"
+            bad_path.write_text(json.dumps(openrouter), encoding="utf-8")
+            original_path = lint.OPENROUTER_POLICY_PATH
+            lint.OPENROUTER_POLICY_PATH = bad_path
+            try:
+                exit_code = lint.main()
+            finally:
+                lint.OPENROUTER_POLICY_PATH = original_path
+        self.assertEqual(exit_code, 1)
+
     def test_defaults_are_selectable_check_fires_on_a_drifted_fixture(self):
         """(issue #589) Positive control: reintroduce the exact drift that was
         live in prod on 2026-08-21 (default_primary/default_critic absent
