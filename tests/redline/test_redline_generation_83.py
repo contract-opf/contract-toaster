@@ -368,16 +368,20 @@ def _part_2_result_mapping(rg, failures: list) -> None:
         corpus=corpus,
         normalized_docx_bytes=_base_draft_docx_bytes(),
     )
-    if result.get("status") != "ERROR":
-        failures.append(f"[2a] Expected status=ERROR (zero applied), got {result}")
-    if result.get("reason") != rg.REASON_BLOCK_EDITS_NOT_APPLIED:
-        failures.append(
-            f"[2b] Expected reason=block_edits_not_applied, got {result.get('reason')!r}"
-        )
+    # Owner decision 2026-12-02 (issue #24), changing this deliberately:
+    # zero applied used to end ERROR / block_edits_not_applied with no
+    # decision. No redline was produced, so it is a complete flag-only
+    # REQUEST_CHANGE -- OK, no document, `FLAGS_ONLY_KEY` set -- and the
+    # refused edit is listed for the attorney in the report below, whose own
+    # reason still names the apply failure.
+    if result.get("status") != "OK" or result.get("decision") != "REQUEST_CHANGE":
+        failures.append(f"[2a] Expected OK / REQUEST_CHANGE (zero applied), got {result}")
+    if not rg.flags_only(result) or result.get("reason") is not None:
+        failures.append(f"[2b] Expected a flags-only result with no reason, got {result}")
     if result.get("docx_bytes") is not None:
         failures.append("[2c] Zero applied must never deliver docx_bytes.")
-    if "decision" in result:
-        failures.append("[2d] MANUAL_REVIEW_REQUIRED is a SYSTEM status, never a legal decision.")
+    if (result.get("analysis_report") or {}).get("reason") != rg.REASON_BLOCK_EDITS_NOT_APPLIED:
+        failures.append("[2d] The report must still name the apply failure.")
     analysis_report = result.get("analysis_report")
     if not analysis_report or analysis_report.get("report_type") != "analysis_report":
         failures.append(f"[2e] Expected an analysis_report artifact, got {analysis_report}")

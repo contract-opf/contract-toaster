@@ -1578,14 +1578,27 @@ def test_a_ledger_insertion_that_fails_to_compile_is_re_hosted_or_fails_closed()
     assert deletions_external["redline_bytes"]
     assert _entry(deletions_external)["inserted"] is False
 
-    # Nothing else to host it: the review fails closed, the rule recorded.
+    # Nothing else to host it, and nothing else at all: no redline was
+    # produced. Owner decision 2026-12-02 (issue #24): that is a complete
+    # flag-only review (OK here, DONE in the runner) rather than an
+    # `ERROR` / `block_edits_not_applied` -- the refused insertion listed in
+    # `changes_not_applied`, the rule recorded. The two cases above, where a
+    # compiled document is withheld, still fail closed.
     alone, _client = _run(
         docx_bytes,
         [_response(critic=True, ledger=[_assert()]), _verdict(JUDGED_RULE)],
         notes_mode="internal",
     )
-    assert (alone["status"], alone.get("reason")) == ("ERROR", "block_edits_not_applied"), alone
+    assert (alone["status"], alone["decision"], alone.get("reason")) == (
+        "OK",
+        "REQUEST_CHANGE",
+        None,
+    ), alone
+    assert alone.get("flags_only_review") is True, alone
     assert not alone.get("redline_bytes")
+    assert [row["reason"] for row in _ledger_rows(alone)] == [
+        redline_block_apply.REASON_BLOCK_OP_UNSUPPORTED_IN_TABLE
+    ], alone.get("analysis_report")
     entry = _entry(alone)
     assert (entry["status"], entry["inserted"]) == (hl.STATUS_ASSERTED, False), entry
     assert alone["hard_ledger"]["asserted"] == 1 and alone["hard_ledger"]["inserted"] == 0
@@ -1631,8 +1644,10 @@ def test_a_ledger_insertion_that_fails_to_compile_is_not_reported_as_inserted() 
         ("external, beside the Term edit", beside_term, {}, "OK"),
         ("internal, beside the Term edit", beside_term, {"notes_mode": "internal"}, "OK"),
         ("both, beside the Term edit", beside_term, {"notes_mode": "both"}, "OK"),
-        ("internal, the only edit", alone, {"notes_mode": "internal"}, "ERROR"),
-        ("external, the only edit", alone, {}, "ERROR"),
+        # Owner decision 2026-12-02 (issue #24): no redline was produced, so
+        # a complete flag-only review rather than ERROR.
+        ("internal, the only edit", alone, {"notes_mode": "internal"}, "OK"),
+        ("external, the only edit", alone, {}, "OK"),
     ]
     for label, responses, kwargs, status in cases:
         result, _client = _run(docx_bytes, list(responses), **kwargs)

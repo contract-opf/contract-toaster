@@ -1043,6 +1043,11 @@ def test_app_delivers_is_observed_and_names_the_runner_rule() -> None:
     check = next(c for c in flag_only["checks"] if c["name"] == "app_delivers")
     assert not check["passed"] and not check["gating"]
     assert "redline_not_persisted" in check["detail"]
+    # Owner decision 2026-12-02: the spine's flags-only marker means DONE.
+    marked = _result_with(_issue(TOPIC_SCOPE))
+    marked[sme.redline_generate.FLAGS_ONLY_KEY] = True
+    delivered = next(c for c in _score(S05, marked)["checks"] if c["name"] == "app_delivers")
+    assert delivered["passed"] and "flags only" in delivered["detail"], delivered
     with_redline = _score_s03(_tracked(_planted(S03)["planted_text"], "For three (3) years."))
     assert next(c for c in with_redline["checks"] if c["name"] == "app_delivers")["passed"]
 

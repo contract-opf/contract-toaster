@@ -73,9 +73,10 @@ bounded-edit topic's standard wording in a tracked insertion: restoring it is
 that topic's designed output.
 
 `app_delivers` (observed, never gated) says whether the app would show this
-result as DONE: the DTS runner ends a REQUEST_CHANGE with no redline document
-`ERROR` / `redline_not_persisted` (#584), so a flag-only REQUEST_CHANGE that
-scores here is not what the user sees.
+result as DONE. Since the owner decision of 2026-12-02 a flag-only
+REQUEST_CHANGE (every issue flag-only or its edit unappliable, marked by the
+spine) is delivered DONE with no document; any other REQUEST_CHANGE without a
+redline still ends `ERROR` / `redline_not_persisted` (#584).
 
 ## The report is substance-free
 
@@ -129,6 +130,7 @@ import document_injection_scan  # noqa: E402
 import eval_budget  # noqa: E402
 import live_smoke_eval  # noqa: E402
 import primary_review_pass  # noqa: E402
+import redline_generate  # noqa: E402
 
 # backend/src modules are top-level on sys.path here (see above) but live in a
 # package for mypy, so they are imported dynamically, as live_smoke_eval's own
@@ -733,13 +735,16 @@ def _bounded_edit_restorations(
 
 
 def app_delivers(result: dict[str, Any]) -> tuple[bool, str]:
-    """Whether the app would end this result DONE. The DTS runner
-    (`backend/src/pipeline_runner.py`, issue #584) ends a REQUEST_CHANGE with no
-    redline document `ERROR` / `redline_not_persisted`, so a flag-only
-    REQUEST_CHANGE that run_review returns OK is not a delivered review."""
+    """Whether the app would end this result DONE: the same test as the
+    runner's `request_change_redline_missing` (`backend/src/pipeline_runner.py`,
+    #584 as narrowed by the owner decision of 2026-12-02). A REQUEST_CHANGE the
+    spine marked flags-only is delivered DONE with no document; any other
+    REQUEST_CHANGE with no redline ends ERROR redline_not_persisted."""
     if result.get("status") != "OK":
         return False, f"ERROR {result.get('reason')}"
     if result.get("decision") == "REQUEST_CHANGE" and not result.get("redline_bytes"):
+        if result.get(redline_generate.FLAGS_ONLY_KEY) is True:
+            return True, "DONE: flags only, no tracked changes"
         return (
             False,
             "REQUEST_CHANGE with no redline: the runner ends it ERROR redline_not_persisted",

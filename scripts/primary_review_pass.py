@@ -3911,6 +3911,125 @@ def _debug_safe_value(value: Any, *, limit: int = _DEBUG_VALUE_MAX_CHARS) -> str
     return rendered
 
 
+#: `ModelInvocationRecord.schema_error_location` / the #643 diagnostic's
+#: `validator` for an unknown-topic rejection (owner decision 2026-12-02,
+#: issue #24). A fixed token: the check has no schema path.
+TOPIC_ID_KNOWN_LOCATION = "playbook_topic_id_known"
+
+
+def _add_id(out: set[str], value: Any) -> None:
+    if isinstance(value, str) and value:
+        out.add(value)
+
+
+def known_topic_ids(
+    playbook: dict[str, Any],
+    opf_doc: Optional[dict[str, Any]] = None,  # noqa: UP045
+    floor_invariants: Any = (),
+) -> frozenset[str]:
+    """Every id the active playbook lets an issue cite as its
+    `playbook_topic_id` (owner decision 2026-12-02, issue #24).
+
+    A v1 playbook: its `topics[].id` and `hard_rejections[].id` (a hard
+    rejection is raised under its own rule id -- the Floor block renders
+    each as `[floor:<id>]`, and `reconciliation`'s guard 1 matches on it).
+
+    An OPF review (`opf_doc` given) cites the vocabulary
+    docs/output-contract.md names: a digest clause id, a taxonomy id, or a
+    Floor/hard-rule id. Collected from every place the document carries one
+    -- `taxonomy.entries[].id` (and its `clause.<id>` digest spelling),
+    `evidence.clauses[]` and `digest.clauses[]` (`id`, `taxonomy_id`),
+    `digest.uncovered_clause_types[].taxonomy_id`, `floor.invariants[].id`,
+    `manifest.hard_rules[]` (`rule_id`, `clause_id`), and the dossiers (their
+    keys, `taxonomy_id` and `floor_rules[].rule_id`) -- plus the ids of the
+    resolved `floor_invariants` the review actually judges. Generous on
+    purpose: the check exists to refuse an id the playbook does not have
+    (an invented or re-spelled one, `nda_term_survival` for
+    `nda-term-survival`), not to second-guess which of the playbook's own
+    ids fits a clause. No id is ever mapped or re-spelled.
+    """
+    ids: set[str] = set()
+    for key in ("topics", "hard_rejections"):
+        entries = playbook.get(key) if isinstance(playbook, dict) else None
+        for entry in entries if isinstance(entries, list) else []:
+            if isinstance(entry, dict):
+                _add_id(ids, entry.get("id"))
+    for invariant in floor_invariants or ():
+        if isinstance(invariant, dict):
+            _add_id(ids, invariant.get("id"))
+    if not isinstance(opf_doc, dict):
+        return frozenset(ids)
+
+    def _entries(section: Any, key: str) -> list[dict[str, Any]]:
+        value = section.get(key) if isinstance(section, dict) else None
+        return (
+            [entry for entry in value or [] if isinstance(entry, dict)]
+            if isinstance(value, list)
+            else []
+        )
+
+    taxonomy_ids: set[str] = set()
+    for entry in _entries(opf_doc.get("taxonomy"), "entries"):
+        _add_id(taxonomy_ids, entry.get("id"))
+    for section in (opf_doc.get("evidence"), opf_doc.get("digest")):
+        for clause in _entries(section, "clauses"):
+            _add_id(ids, clause.get("id"))
+            _add_id(taxonomy_ids, clause.get("taxonomy_id"))
+    for entry in _entries(opf_doc.get("digest"), "uncovered_clause_types"):
+        _add_id(taxonomy_ids, entry.get("taxonomy_id"))
+    for invariant in _entries(opf_doc.get("floor"), "invariants"):
+        _add_id(ids, invariant.get("id"))
+    for rule in _entries(opf_doc.get("manifest"), "hard_rules"):
+        _add_id(ids, rule.get("rule_id"))
+        _add_id(ids, rule.get("clause_id"))
+    dossiers = opf_doc.get("dossiers")
+    for clause_id, dossier in dossiers.items() if isinstance(dossiers, dict) else []:
+        _add_id(ids, clause_id)
+        if isinstance(dossier, dict):
+            _add_id(taxonomy_ids, dossier.get("taxonomy_id"))
+            for rule in dossier.get("floor_rules") or []:
+                if isinstance(rule, dict):
+                    _add_id(ids, rule.get("rule_id"))
+    ids |= taxonomy_ids
+    ids |= {f"clause.{taxonomy_id}" for taxonomy_id in taxonomy_ids}
+    return frozenset(ids)
+
+
+def _unknown_topic_id_error(parsed: Any, known: Optional[Any]) -> str | None:  # noqa: UP045
+    """The first `playbook_topic_id` in `parsed` (its `issues`, then
+    `critic_delta.added_issues`) that is not in `known`, phrased as a
+    validation error, or `None` when `known` is `None` (the check is off) or
+    every cited id is known.
+
+    Owner decision 2026-12-02 (issue #24): a cheap model emitted underscored
+    ids (`nda_term_survival`) the active playbook does not have, and the
+    review accepted them. An unknown topic id is an invalid model answer --
+    reported under the same `schema_invalid` token as the schema check and
+    `_duplicate_issue_key_error`, so it spends the pass's ordinary bounded
+    retry and fails the pass closed when the retry also cites one. Never
+    repaired: underscores are not mapped to hyphens, nor any other guess.
+    The id quoted back is the model's own, already held to the schema's
+    `playbook_topic_id` pattern (lowercase word characters and separators).
+    """
+    if known is None or not isinstance(parsed, dict):
+        return None
+    issues = list(parsed.get("issues") or [])
+    critic_delta = parsed.get("critic_delta")
+    if isinstance(critic_delta, dict):
+        issues += list(critic_delta.get("added_issues") or [])
+    for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        topic_id = issue.get("playbook_topic_id")
+        if isinstance(topic_id, str) and topic_id not in known:
+            return (
+                f"playbook_topic_id {topic_id!r} is not a topic id in the active playbook; "
+                "copy a topic id exactly as the playbook spells it, never a new or "
+                "re-spelled one"
+            )
+    return None
+
+
 def validate_model_response(
     raw_text: str,
     *,
@@ -3918,6 +4037,7 @@ def validate_model_response(
     schema_path: Path = OUTPUT_SCHEMA_PATH,
     schema_error_sink: Optional[Callable[[dict[str, Any]], None]] = None,  # noqa: UP045
     schema_location_sink: Optional[Callable[[str], None]] = None,  # noqa: UP045
+    known_topic_ids: Optional[Any] = None,  # noqa: UP045
 ) -> tuple[bool, Any]:
     """Unwrap -> parse -> stamp envelope -> strictly schema-validate a raw
     model response.
@@ -4010,6 +4130,13 @@ def validate_model_response(
     document, never the instance, so it is safe to persist on the invocation
     ledger (`ModelInvocationRecord.schema_error_location`) and is wired on
     every review, not only a diagnostic one.
+
+    `known_topic_ids` (owner decision 2026-12-02, issue #24; default `None`
+    -> no check): the active playbook's citable ids (`known_topic_ids()`).
+    When given, an issue whose `playbook_topic_id` is not among them is
+    rejected as `schema_invalid` (`_unknown_topic_id_error`), with
+    `TOPIC_ID_KNOWN_LOCATION` as its location -- one more contract
+    violation on the one retry path.
     """
     try:
         parsed = json.loads(_extract_json_object(raw_text))
@@ -4117,6 +4244,22 @@ def validate_model_response(
         if schema_location_sink is not None:
             schema_location_sink(ISSUE_KEY_UNIQUENESS_LOCATION)
         return False, f"schema_invalid: {duplicate}"
+    unknown_topic = _unknown_topic_id_error(parsed, known_topic_ids)
+    if unknown_topic is not None:
+        # Owner decision 2026-12-02 (issue #24): the same token, sinks and
+        # retry path as the uniqueness check just above.
+        if schema_error_sink is not None:
+            schema_error_sink(
+                {
+                    "message": unknown_topic,
+                    "path": "",
+                    "validator": TOPIC_ID_KNOWN_LOCATION,
+                    "offending_value": "",
+                }
+            )
+        if schema_location_sink is not None:
+            schema_location_sink(TOPIC_ID_KNOWN_LOCATION)
+        return False, f"schema_invalid: {unknown_topic}"
     return True, parsed
 
 
@@ -4299,9 +4442,17 @@ def run_primary_pass(
     block_map: dict[str, Any] | None = None,
     cancel_checkpoint: Callable[[], None] | None = None,
     attempt_diagnostic_write: Optional[Callable[[dict[str, Any]], None]] = None,  # noqa: UP045
+    known_topic_ids: Optional[Any] = None,  # noqa: UP045
 ) -> dict[str, Any]:
     """Run the primary review pass end-to-end (data-flow steps 14-15-17 for
     the primary pass).
+
+    `known_topic_ids` (owner decision 2026-12-02, issue #24; default `None`
+    -> unchecked): the active playbook's citable topic ids, handed to
+    `validate_model_response`. A response citing any other id is rejected
+    like a schema violation -- one informed retry, then the pass fails
+    closed (`REASON_STRUCTURED_OUTPUT_RETRY_EXHAUSTED`). `review_spine
+    .run_review` always supplies it.
 
     `output_schema_path` (issue #624, default `OUTPUT_SCHEMA_PATH` =
     `playbooks/output-schema-v3.json` since issue #627) is the one place the
@@ -4710,6 +4861,7 @@ def run_primary_pass(
                     None if attempt_diagnostic_write is None else schema_errors.append
                 ),
                 schema_location_sink=schema_locations.append,
+                known_topic_ids=known_topic_ids,
             )
             if is_valid:
                 # Issue #627: prove the block transcript against the real

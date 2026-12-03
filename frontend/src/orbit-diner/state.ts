@@ -107,8 +107,15 @@ export function statusText(m: ReviewModel) {
   if (m.status === "LOADED")
     return canSubmit(m) ? "Ready to start" : "Choose an active playbook";
   if (m.status === "SUBMITTING") return "Uploading…";
+  // Owner decision 2026-12-02 (issue #24): a REQUEST_CHANGE can complete
+  // with no redline when every issue is flag-only, and "Review complete"
+  // beside "Changes requested" would leave the reader hunting for one.
   if (m.status === "DONE")
-    return m.hasOutput ? "Redline ready" : "Review complete";
+    return m.hasOutput
+      ? "Redline ready"
+      : m.result?.decision === "REQUEST_CHANGE"
+        ? "Flags only, no tracked changes"
+        : "Review complete";
   if (m.status === "ERROR") return "That one burnt.";
   if (isManual(m)) return "Needs a human";
   if (m.status === "CANCELLED") return "Cancelled";

@@ -308,9 +308,16 @@ def run_critic_pass(
     attempt_diagnostic_write: Optional[Callable[[dict[str, Any]], None]] = None,  # noqa: UP045
     hard_ledger: Sequence[dict[str, Any]] | None = None,
     dossiers: Sequence[dict[str, Any]] | None = None,
+    known_topic_ids: Optional[Any] = None,  # noqa: UP045
 ) -> dict[str, Any]:
     """Run the adversarial critic pass end-to-end (data-flow step 16, critic
     half).
+
+    `known_topic_ids` (owner decision 2026-12-02, issue #24; default `None`
+    -> unchecked): the same seam as `primary_review_pass.run_primary_pass`'s.
+    An issue (or added issue) citing a topic id the active playbook does not
+    have is rejected like a schema violation, so the critic gets its one
+    informed retry and then fails closed as `critic_schema_invalid`.
 
     `output_schema_path` (issue #624): the same seam as
     `primary_review_pass.run_primary_pass` -- see that function's own
@@ -673,6 +680,9 @@ def run_critic_pass(
                     None if attempt_diagnostic_write is None else schema_errors.append
                 ),
                 schema_location_sink=schema_locations.append,
+                # Owner decision 2026-12-02 (issue #24): an unknown topic id
+                # is a schema-class rejection on this same retry path.
+                known_topic_ids=known_topic_ids,
             )
             if is_valid:
                 # Issue #137: two cross-response checks the JSON Schema cannot

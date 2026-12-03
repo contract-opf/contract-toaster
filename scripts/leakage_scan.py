@@ -83,14 +83,23 @@ audience is a fixed property of the field.
 
 Checks 1 and 4 are the never-acceptable set: blocked on BOTH channels.
 
-**Exactly ONE field is `internal`: `internal_rationale_for_footnote`**
-(issue #522, epic #519 item D -- the renderer that keeps it out of the
-counterparty-bound document landed with it, never one without the other;
-`redline_generate.INTERNAL_RATIONALE_FIELD`,
-`footnote_audience.footnote_texts_for_notes_mode`). It is SCANNED, not
-skipped: the never-acceptable set (checks 1 and 4) blocks it exactly as it
-blocks an external field, and only the permissive column differs. Every
-other field in `_FIELD_CHANNELS` is `external`.
+**Three fields are `internal`.** The first is
+`internal_rationale_for_footnote` (issue #522, epic #519 item D -- the
+renderer that keeps it out of the counterparty-bound document landed with
+it, never one without the other; `redline_generate.INTERNAL_RATIONALE_FIELD`,
+`footnote_audience.footnote_texts_for_notes_mode`). The other two are the
+critic's `critic_delta.dispositions[].reason` and
+`critic_delta.rationale_objections[].objection` (owner decision 2026-12-02,
+issue #24): each reaches only the review's owner (the analysis artifact and
+`get_review_detail`), never the console, a receipt, a cover note or the
+delivered `.docx`, and a critic echoing playbook wording there had failed
+whole reviews closed. A disposition reason's only rendered copy is the
+`overrides[].reason` a computed override copies it into, which the internal
+footnotes quote; that field stays `external` and is scanned in its own
+right. All three are SCANNED, not skipped: the never-acceptable set
+(checks 1 and 4) blocks them exactly as it blocks an external field, and
+only the permissive column differs. Every other field in `_FIELD_CHANNELS`
+is `external`.
 
 `external_rationale_for_footnote` in particular stays external-bound in
 every notes mode: it is dropped verbatim into the delivered `.docx`
@@ -586,11 +595,11 @@ RENDERED_EDIT_ADDED_PREFIX = "+ "
 # name; a `critic_delta.added_issues[]` entry reuses the bare per-issue
 # names, exactly as `_scan_issue_fields` does for a primary issue).
 #
-# Every entry is CHANNEL_EXTERNAL. That is the whole point of this ticket
-# landing before #522: the internal ruleset exists and is tested, but no
-# real field can reach it yet. A future internal-bound field is added here
-# by #522, together with the renderer that keeps it out of the delivered
-# document -- never one without the other.
+# Every entry was CHANNEL_EXTERNAL when this ticket landed, before #522: the
+# internal ruleset existed and was tested, but no real field could reach it.
+# #522 added `internal_rationale_for_footnote` together with the renderer
+# that keeps it out of the delivered document, and the owner decision of
+# 2026-12-02 (issue #24) added the two critic fields nothing renders.
 #
 # This is the SAME shape as `_REPLACEMENT_TEXT_FIELDS` below (issue #208's
 # per-field switch), deliberately: a static, field-name-keyed declaration
@@ -643,7 +652,18 @@ _FIELD_CHANNELS: dict[str, str] = {
     # the delivered `.docx` now quote. Replacement-text class like its
     # sibling suggestion (`_REPLACEMENT_TEXT_FIELDS`).
     "critic_delta.primary_replacement_text": CHANNEL_EXTERNAL,
-    "critic_delta.rationale_objections.objection": CHANNEL_EXTERNAL,
+    # Owner decision 2026-12-02 (issue #24): internal. The critic's
+    # objection to a rationale reaches only the review's owner (the analysis
+    # artifact, `get_review_detail`): the console, the receipt and the
+    # download gate never read it, and since issue #140 the internal
+    # footnotes render `overrides` instead of this deprecated array. It is
+    # still scanned, so the never-acceptable set (system-prompt leakage,
+    # excessive precedent quotation) still blocks it. Everything the
+    # internal channel permits is permitted here: playbook wording, precedent
+    # ids, strategy phrasing, and past counterparty names (check 3 is
+    # external-only) -- the same audience as the internal footnotes. Its `section_ref`
+    # below stays external.
+    "critic_delta.rationale_objections.objection": CHANNEL_INTERNAL,
     # Issue #132: the critic delta's locators, which name the section in
     # each internal footnote note. Model-authored and, from #132, document
     # text. An added issue's two are keyed by their prefixed names, not the
@@ -663,10 +683,17 @@ _FIELD_CHANNELS: dict[str, str] = {
     # `added_issues[]` entry does. All of them reach the review's owner, and
     # since issue #140 the override records are what the internal footnotes
     # of the delivered `.docx` explain (`redline_generate
-    # ._critic_delta_internal_notes`), so all of them are judged on the
-    # strict external ruleset -- rendering into an internal footnote never
-    # relaxes it.
-    "critic_delta.dispositions.reason": CHANNEL_EXTERNAL,
+    # ._critic_delta_internal_notes`), so the override fields are judged on
+    # the strict external ruleset -- rendering into an internal footnote
+    # never relaxes it.
+    #
+    # Owner decision 2026-12-02 (issue #24): the disposition reason is
+    # internal. It reaches only the review's owner (analysis artifact,
+    # `get_review_detail`); nothing renders it. Its one rendered copy is the
+    # `overrides[].reason` a computed override takes from it
+    # (`reconciliation.reconcile`), which is scanned below as itself, on the
+    # external ruleset. The never-acceptable set still blocks it here.
+    "critic_delta.dispositions.reason": CHANNEL_INTERNAL,
     "critic_delta.overrides.reason": CHANNEL_EXTERNAL,
     "critic_delta.overrides.primary_value": CHANNEL_EXTERNAL,
     "critic_delta.overrides.critic_value": CHANNEL_EXTERNAL,
@@ -2306,7 +2333,7 @@ class LeakageScanner:
         `CHANNEL_INTERNAL` (a typo, `None`, a notes-mode string passed here
         by mistake) is treated as external -- fail closed.
 
-        No real field reaches `CHANNEL_INTERNAL` today; see the module
+        Three real fields reach `CHANNEL_INTERNAL`; see the module
         docstring's "Two rulesets" section.
         """
         if not text:

@@ -63,7 +63,7 @@ The pipeline validates every model response against this schema before any redli
 | `issues[].external_rationale_for_footnote` | string, 1–800 chars |
 | `issues[].internal_rationale_for_footnote` | string, 1–800 chars, **OPTIONAL** — **new in v2**, carried into v3 unchanged; the one internal-audience field. Asked for, and rendered, only in the `internal`/`both` notes modes; see [Which rationale becomes a footnote](#which-rationale-becomes-a-footnote-the-reviews-notes-mode-issue-522-epic-519-item-d) |
 | `issues[].proposed_replacement_text` | string, max 8000 chars |
-| `issues[].playbook_topic_id` | `^[a-z0-9_]+(?:[-.][a-z0-9_]+)*$` — the id copied verbatim out of the ACTIVE playbook's own vocabulary. Admits kebab-case (a v1 playbook's `topics[].id`), snake_case and the dotted digest form (`clause.ferpa_student_records`): `playbooks/opf/playbook.schema-0.{2,3}.json` constrains an OPF playbook's `taxonomy.entries[].id` to `^[a-z0-9_]+$`, so underscore is a **word character here, not a separator** — rejecting it (issue #672) made 39 of the 61 topics in the real `educational-affiliation` playbook uncitable and discarded every review that cited one (issue #671). Still not free text: uppercase, whitespace, path punctuation, and a leading/trailing/doubled `-`/`.` separator are rejected |
+| `issues[].playbook_topic_id` | `^[a-z0-9_]+(?:[-.][a-z0-9_]+)*$` — the id copied verbatim out of the ACTIVE playbook's own vocabulary. Since the owner decision of 2026-12-02 (issue #24) an id the active playbook does not have is rejected as `schema_invalid` inside the pass's bounded retry (`primary_review_pass.known_topic_ids`) and is never re-spelled (an underscored `nda_term_survival` is not mapped to `nda-term-survival`). Admits kebab-case (a v1 playbook's `topics[].id`), snake_case and the dotted digest form (`clause.ferpa_student_records`): `playbooks/opf/playbook.schema-0.{2,3}.json` constrains an OPF playbook's `taxonomy.entries[].id` to `^[a-z0-9_]+$`, so underscore is a **word character here, not a separator** — rejecting it (issue #672) made 39 of the 61 topics in the real `educational-affiliation` playbook uncitable and discarded every review that cited one (issue #671). Still not free text: uppercase, whitespace, path punctuation, and a leading/trailing/doubled `-`/`.` separator are rejected |
 | `issues[].internal_precedent_citation` | string (max 500 chars) or null |
 | `issues[].provenance` | `"model"` \| `"critic-added"` \| `"detector:<rule_id>"` (plus the pipeline-only `"primary-retained"`, issue #138, and `"ledger:<rule_id>"`, issue #147) — **system metadata only**; see [Per-issue provenance and confidence band](#per-issue-provenance-and-confidence-band) |
 | `issues[].source_quote` | string, 1–8000 chars, **OPTIONAL** — **v2 only**; see [Schema versions (v1 → v2)](#schema-versions-v1--v2) |
@@ -414,12 +414,14 @@ what code does with it.
   protections were not found in the agreement: 1 is asserted in the redline and 1 is flagged only.") —
   replacing an ACCEPT's no-change summary, appended to a REQUEST_CHANGE's. Those counts are what the
   delivered document carries: the sentence is rebuilt after stage 5 from the settled record (below). The
-  review is `DONE`; there is no manual-review outcome (#133). It is not `DONE` when nothing is delivered
-  (a REQUEST_CHANGE with no delivered document never is, #584): a refused insertion that was the review's
-  only edit ends it `ERROR` / `block_edits_not_applied` (as does one beside deletions alone in a notes mode
-  with internal content, since no insertion is left to carry its internal note, #165 -- whether stage 5
-  refused the ledger's own insertion or the critic's copy that stood in for it), and a review whose only ledger entries have no standard language
-  delivers no document, which the runner ends `ERROR` / `redline_not_persisted`.
+  review is `DONE`; there is no manual-review outcome (#133). A refused insertion beside deletions alone
+  in a notes mode with internal content ends it `ERROR` / `block_edits_not_applied`, since no insertion is
+  left to carry its internal note (#165 -- whether stage 5 refused the ledger's own insertion or the
+  critic's copy that stood in for it). A refused insertion that was the review's only edit, and a review
+  whose only ledger entries have no standard language, produce no redline: since the owner decision of
+  2026-12-02 (issue #24, [flag-only reviews](#a-flag-only-review-is-complete-owner-decision-2026-12-02))
+  each is `DONE` / `REQUEST_CHANGE` with no document, where before it ended `ERROR` /
+  `block_edits_not_applied` and `ERROR` / `redline_not_persisted` (#584) respectively.
 - **The record.** `hard_ledger` on the result (and the analysis artifact, and `get_review_detail`) is
   `{entries: [{rule_id, clause_id, status, reason, predicate, block_id, span_sha256, inserted,
   anchor_block_id, issue_key, judge_recommendation?}], cleared, asserted, inserted}` — no span, clause or
@@ -630,6 +632,27 @@ or an infrastructure failure — and the `reason` token names which. The full, c
 and does not produce each status is owned by
 [ARCHITECTURE.md → `status` vs `confidence_state`/`confidence_band`](../ARCHITECTURE.md#storage).
 
+### A flag-only review is complete (owner decision 2026-12-02)
+
+Issue #24, after the cheap-model smoke run (PR #222). A `REQUEST_CHANGE` review that produces **no
+redline** because every issue is flag-only — nothing was proposed (a topic whose
+`replacement_text.mode` is `none`, a ledger entry with no standard language) — or because every
+edit it proposed could not be applied (a delete that crosses a physical paragraph, a pen-rule refusal
+of its derived text, a rolled-back change set, a refused ledger insertion) completes: `DONE`, its
+decision kept, no output object. Each issue reaches the attorney through the findings and
+`analysis_report.changes_not_applied` with its own reason — the report a partial delivery already
+carries — and the console's status reads "Flags only, no tracked changes". There is no download, so
+the deliverable is the issue list; the unchanged input stays available as the original.
+
+This narrows #584 deliberately. A redline that **was** produced and is not in object storage is still
+`ERROR` / `redline_not_persisted`, and so is a `REQUEST_CHANGE` with no issue at all. A compiled
+document a gate withholds is still `ERROR` too: a failed round trip or an unnormalizable document
+(`block_edits_not_applied`, the cause per entry), and the #165 ledger guard. Before the decision the
+never-attempted shape ended `ERROR` / `redline_not_persisted` and the attempted-and-refused one
+`ERROR` / `block_edits_not_applied`. The mechanism is `redline_generate.FLAGS_ONLY_KEY` and
+`pipeline_runner.request_change_redline_missing`; [ARCHITECTURE.md → Storage](../ARCHITECTURE.md#storage)
+records all three decisions of that date.
+
 ## Per-issue provenance and confidence band
 
 ### Framing rule: system metadata, never a legal category
@@ -832,7 +855,7 @@ change:
 |---|---|
 | `overrides[].reason`, `.primary_value`, `.critic_value` (on a computed entry, the `+` lines of its rendered edit records, and of `.primary_edits` / `.critic_edits`) | `external` |
 | `overrides[].section_ref` (stamped by the reconciler, issue #140) | `external` |
-| `dispositions[].reason` (a computed `dropped` entry's reason) | `external` |
+| `overrides[].reason` copied from a `dispositions[].reason` (a computed `dropped` or `replaced` entry's reason) | `external` — the source field itself is `internal` (owner decision 2026-12-02, issue #24), the rendered copy is not |
 | a computed `added` entry's `critic_issue.external_rationale_for_footnote` | `external` |
 | a computed `added` entry's `critic_issue.internal_rationale_for_footnote` | `internal` — still blocked by the never-acceptable checks (system-prompt leakage, excessive precedent quotation) |
 
@@ -1277,10 +1300,10 @@ as its response keys — the rename is a storage-layer fact, not an API one. See
 | `proposed_replacement_text` | Generated `.docx` redline | Yes | `external` |
 | `critic_delta.contested_replacements[].critic_objection` / `.critic_suggested_replacement` | Admin view; reviewer detail view; internal `.docx` footnotes in the `internal`/`both` notes modes (#132) | Yes | `external` |
 | `critic_delta.contested_replacements[].primary_replacement_text` | The critic's restatement of the wording it contests: the result's `critic_delta` (no view renders it); internal `.docx` footnotes in the `internal`/`both` notes modes (#132) | Yes (replacement-text class, like `critic_suggested_replacement`) | `external` |
-| `critic_delta.rationale_objections[].objection` | Admin view; reviewer detail view; internal `.docx` footnotes in the `internal`/`both` notes modes (#132) | Yes | `external` |
+| `critic_delta.rationale_objections[].objection` | The analysis artifact and `get_review_detail`'s `critic_delta` only: no view renders it, and since #140 the internal footnotes render `overrides` instead | Yes | `internal` (owner decision 2026-12-02, issue #24) |
 | `critic_delta.contested_replacements[].section_ref`, `critic_delta.rationale_objections[].section_ref`, `critic_delta.added_issues[].section_ref` / `.section_title` | Admin view; reviewer detail view; internal `.docx` footnotes in the `internal`/`both` notes modes, where each note names its section (#132) | Yes (locators — see below) | `external` |
 | `critic_delta.added_issues[]` | Admin view; reviewer detail view; internal `.docx` footnotes in the `internal`/`both` notes modes (#132) | Yes (each scanned as a primary issue) | `external` (per field, as above) |
-| `critic_delta.dispositions[].reason` | The analysis artifact and `get_review_detail`'s `critic_delta` (#138) | Yes | `external` |
+| `critic_delta.dispositions[].reason` | The analysis artifact and `get_review_detail`'s `critic_delta` (#138); rendered only through the `overrides[].reason` a computed override copies it into, scanned as that field | Yes | `internal` (owner decision 2026-12-02, issue #24) |
 | `critic_delta.overrides[].reason`, and a critic-stated override's `.primary_value` / `.critic_value` | The analysis artifact and `get_review_detail`'s `critic_delta` (#138); internal `.docx` footnotes in the `internal`/`both` notes modes (#140) | Yes (the two values are replacement-text class when the entry's `field` is `replacement_text`) | `external` |
 | A computed override's `.primary_value` / `.critic_value` / `.primary_edits` / `.critic_edits` (rendered edit records) | The analysis artifact and `get_review_detail`'s `critic_delta` (#138); their `+` lines in internal `.docx` footnotes in the `internal`/`both` notes modes (#140) | Yes — every line except a `- removed text` line, the `+ ` prefix stripped (replacement-text class, like the insert segment each restates) | `external` |
 | A computed override's `.primary_issue` / `.critic_issue` | The analysis artifact and `get_review_detail`'s `critic_delta` (#138); an `added` entry's `critic_issue` rationales in internal `.docx` footnotes (#140) | Yes (each scanned as a primary issue) | `external` (per field, as above) |

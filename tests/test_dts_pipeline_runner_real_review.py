@@ -533,8 +533,18 @@ class TestRunRealPipeline(unittest.TestCase):
         self.assertNotIn(f"outputs/{REVIEW_ID}/out.docx", keys)
         self.assertEqual(keys, [f"outputs/{REVIEW_ID}/analysis.json"])
 
-    def test_request_change_with_no_output_does_not_reach_done(self) -> None:
-        """Issue #584 (live evidence, review c81d29c0-...): every issue the
+    def test_flag_only_request_change_reaches_done_with_no_output(self) -> None:
+        """Owner decision 2026-12-02 (issue #24), changing #584 deliberately.
+
+        Before it, this exact review ended `ERROR` / `redline_not_persisted`
+        (the history below). A REQUEST_CHANGE whose every issue is flag-only
+        produced no redline at all, so there was nothing to persist: it is now
+        delivered `DONE` with its decision and issues, no output object, and
+        no `failing_stage`. The other half of #584 -- a redline that WAS
+        produced and is not in object storage -- stays an error:
+        `test_produced_redline_not_persisted_still_errors` below.
+
+        The original #584 note: Issue #584 (live evidence, review c81d29c0-...): every issue the
         model raised was TRUE flag-only (no `proposed_replacement_text`), so
         `redline_generate.generate_redline`'s own "nothing to attempt"
         branch returns `status="OK"`, `decision="REQUEST_CHANGE"`,
@@ -585,35 +595,67 @@ class TestRunRealPipeline(unittest.TestCase):
                 model_client=client,
             )
 
-        # Positive control lives in test_request_change_reaches_done_with_
-        # output_object above: a REQUEST_CHANGE that DID persist an object
-        # stays DONE, untouched by this fix.
-        self.assertNotEqual(
-            reviews_table.item["status"],
-            "DONE",
-            "A REQUEST_CHANGE with no output object must not report DONE.",
+        self.assertEqual(reviews_table.item["status"], "DONE")
+        self.assertEqual(reviews_table.item["decision"], "REQUEST_CHANGE")
+        self.assertNotIn("reason", reviews_table.item)
+        self.assertNotIn("failing_stage", reviews_table.item)
+        self.assertNotIn("output_s3_key", reviews_table.item)
+        keys = [put["Key"] for put in s3.puts]
+        self.assertNotIn(f"outputs/{REVIEW_ID}/out.docx", keys)
+        self.assertIn(f"outputs/{REVIEW_ID}/analysis.json", keys)
+        # The issues reach the attorney through the analysis artifact, each
+        # listed in `changes_not_applied` with its own reason.
+        analysis = json.loads(
+            next(put["Body"] for put in s3.puts if put["Key"].endswith("analysis.json"))
         )
+        self.assertEqual(len(analysis["findings"]), 1)
+        self.assertEqual(len(analysis["analysis_report"]["changes_not_applied"]), 1)
+        self.assertEqual(analysis["analysis_report"]["report_type"], "flag_only_report")
+        settle.assert_called_once()
+
+    def test_produced_redline_not_persisted_still_errors(self) -> None:
+        """The half of #584 the owner decision of 2026-12-02 keeps: the spine
+        produced a redline (the same review as the positive control above),
+        and nothing was persisted -- simulated by the output writer returning
+        no key. That is `ERROR` / `redline_not_persisted`, never DONE, and the
+        row carries no decision (issue #95)."""
+        docx_bytes = _build_draft_docx({"sec-8": _SEC8_DRAFT_TEXT})
+        client = _fake_client(
+            _primary_request_change_response(docx_bytes), _critic_no_delta_response(docx_bytes)
+        )
+        reviews_table = FakeReviewsTable()
+        s3 = FakeS3({f"uploads/user-1/{REVIEW_ID}/in.docx": docx_bytes})
+
+        with (
+            patch.object(pr, "_settle_reservation"),
+            patch.object(pr, "_write_real_output", return_value=None),
+        ):
+            pr.run_real_pipeline(
+                REVIEW_ID,
+                _payload(),
+                dynamodb_resource=FakeDDB(reviews_table),
+                s3_client=s3,
+                model_client=client,
+            )
+
         self.assertEqual(reviews_table.item["status"], "ERROR")
         self.assertEqual(reviews_table.item.get("reason"), "redline_not_persisted")
         self.assertEqual(reviews_table.item.get("failing_stage"), "persist_result")
         self.assertNotIn("output_s3_key", reviews_table.item)
-        # Issue #95: this row must NOT keep the spine's original REQUEST_CHANGE
-        # decision now that status has been downgraded to a SYSTEM status --
-        # `frontend/src/outcome.ts`'s own invariant is that a SYSTEM status
-        # must never carry a decision, and a stale REQUEST_CHANGE here is
-        # exactly what made this failed review render as "Changes requested"
-        # (the #666 failure-painted-as-success bug, reopened through this
-        # branch). `assertIsNone`, not `assertNotIn`: a caller that decides
-        # to write `decision: None` explicitly must remain fine too, unlike
-        # `output_s3_key`/`failing_stage` above, which use the "absent, never
-        # a null placeholder" convention documented on `_write_real_terminal`.
+        # Issue #95: a SYSTEM status never carries the spine's decision.
         self.assertIsNone(reviews_table.item.get("decision"))
-        # The findings are not lost -- the analysis artifact is still
-        # written, same as any other terminal outcome.
-        keys = [put["Key"] for put in s3.puts]
-        self.assertNotIn(f"outputs/{REVIEW_ID}/out.docx", keys)
-        self.assertIn(f"outputs/{REVIEW_ID}/analysis.json", keys)
-        settle.assert_called_once()
+
+    def test_request_change_redline_missing_rule(self) -> None:
+        """The shared #584 predicate (runner and AWS review-stage Lambda)."""
+        flags = {"decision": "REQUEST_CHANGE", "flags_only_review": True, "redline_bytes": None}
+        self.assertFalse(pr.request_change_redline_missing(flags, None))
+        # No flag: no evidence the review was flag-only, so still an error.
+        self.assertTrue(pr.request_change_redline_missing({"decision": "REQUEST_CHANGE"}, None))
+        # Bytes were produced: never flags-only, whatever the flag says.
+        produced = {**flags, "redline_bytes": b"PK"}
+        self.assertTrue(pr.request_change_redline_missing(produced, None))
+        self.assertFalse(pr.request_change_redline_missing(produced, "outputs/x/out.docx"))
+        self.assertFalse(pr.request_change_redline_missing({"decision": "ACCEPT"}, None))
 
     def test_unhandled_exception_records_stage_failure_not_wedged(self) -> None:
         """A missing upload object blows up at the fetch-upload stage

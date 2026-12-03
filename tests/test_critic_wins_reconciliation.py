@@ -742,9 +742,11 @@ def _revise(override: dict[str, Any] | None = None, *, reason: str = "Reviewed."
     }
 
 
-#: The new scanned names, each declared on the external channel.
+#: The new scanned names, each declared on the external channel -- except
+#: `critic_delta.dispositions.reason`, internal since the owner decision of
+#: 2026-12-02 (issue #24): nothing renders it, and its one rendered copy is
+#: the computed override's `reason`, which stays here.
 _AUDIT_RECORD_FIELDS = (
-    "critic_delta.dispositions.reason",
     "critic_delta.overrides.reason",
     "critic_delta.overrides.primary_value",
     "critic_delta.overrides.critic_value",
@@ -767,10 +769,22 @@ def test_every_audit_record_text_is_scanned(failures: list[str]) -> None:
 
     cases = [
         (
-            "a disposition reason",
+            # Owner decision 2026-12-02 (issue #24): a disposition reason is
+            # scanned on the internal ruleset, so the playbook gram in it
+            # passes -- but a DROP copies it into its computed override's
+            # `reason`, which the internal footnotes render, and that copy
+            # still blocks on the external ruleset.
+            "a disposition reason a computed override copies",
             _response(sec8, []),
-            _response(sec8, [], critic_delta=_revise(reason=leaked)),
-            "critic_delta.dispositions.reason",
+            _response(
+                [],
+                [],
+                critic_delta={
+                    "dispositions": [{"issue_id": "I1", "disposition": "DROP", "reason": leaked}],
+                    "overrides": [],
+                },
+            ),
+            "critic_delta.overrides.reason",
         ),
         (
             "a critic override's reason",
@@ -835,6 +849,23 @@ def test_every_audit_record_text_is_scanned(failures: list[str]) -> None:
     for field_name in _AUDIT_RECORD_FIELDS:
         if ls._FIELD_CHANNELS.get(field_name) != ls.CHANNEL_EXTERNAL:
             failures.append(f"[10b] {field_name!r} must be declared on the external channel")
+
+    # Owner decision 2026-12-02 (issue #24): a KEEP/REVISE whose edits match
+    # creates no override, so the disposition reason is the playbook gram's
+    # only carrier -- internal, so it passes.
+    kept = recon.reconcile(
+        primary_result=json.loads(_response(sec8, [])),
+        critic_result=json.loads(_response(sec8, [], critic_delta=_revise(reason=leaked))),
+        hard_rejection_rule_ids=hard_ids,
+    )
+    outcome = ls.scan_model_output(kept, corpus)
+    if outcome.blocked:
+        failures.append(
+            "[10e] a playbook gram in a disposition reason alone must pass (internal channel); "
+            f"blocked on {outcome.field_name!r}"
+        )
+    if ls._FIELD_CHANNELS.get("critic_delta.dispositions.reason") != ls.CHANNEL_INTERNAL:
+        failures.append("[10f] 'critic_delta.dispositions.reason' must be declared internal")
 
     # Precision: the words an edit REMOVES are the document's own (the block
     # transcript proves them against its bytes), not model prose -- a
