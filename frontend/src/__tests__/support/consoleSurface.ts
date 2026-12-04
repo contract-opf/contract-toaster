@@ -284,7 +284,10 @@ export async function choosePlaybook(playbookId: string): Promise<void> {
  * (owner request, 2026-12-04).
  */
 export function pressPlaybookWindow(): void {
-  fireEvent.pointerDown(screen.getByTestId('review-playbook-dial'), { button: 0 });
+  fireEvent.pointerDown(screen.getByTestId('review-playbook-dial'), {
+    button: 0,
+    pointerType: 'mouse',
+  });
 }
 
 /**

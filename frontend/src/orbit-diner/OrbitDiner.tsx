@@ -1168,7 +1168,7 @@ export function OrbitDiner({
                     {selected?.display_name ?? "Choose a playbook"}
                   </span>
                   {/* Owner request (2026-12-04): on the illustrated toaster,
-                      clicking or tapping the window opens the same styled,
+                      clicking the window with a mouse opens the same styled,
                       searchable picker the "Browse playbooks" key used to,
                       instead of the browser's unstyled drop-down, and that
                       key is gone from the base rail. The native select
@@ -1181,14 +1181,16 @@ export function OrbitDiner({
                     value={p.playbookId}
                     onChange={(e) => changeBook(e.target.value)}
                     onPointerDown={(e) => {
-                      if (plainView || e.button !== 0) return;
+                      // Mouse and pen only. A touch keeps the phone's own
+                      // picker, which is good there, and opening on a touch
+                      // pointerdown would fire before the browser knows the
+                      // finger was starting a scroll. Cancelling a mouse
+                      // pointerdown also suppresses the mousedown that
+                      // would open the native list (checked in Chrome).
+                      if (plainView || e.pointerType === "touch" || e.button !== 0)
+                        return;
                       e.preventDefault();
                       open("playbooks", e.currentTarget);
-                    }}
-                    onMouseDown={(e) => {
-                      // Belt and braces: some engines open the native list
-                      // from mousedown even when pointerdown was cancelled.
-                      if (!plainView) e.preventDefault();
                     }}
                     data-testid="review-playbook-dial"
                     aria-label="Playbook type"
@@ -1454,13 +1456,20 @@ export function OrbitDiner({
                 data-testid="review-file-input"
                 aria-label="Choose Word document"
               />
-              <button
-                className="od-link-key"
-                type="button"
-                onClick={() => file.current?.click()}
-              >
-                {m.filename ? "Replace document" : "Choose document"}
-              </button>
+              {/* Owner request (2026-12-04): on the illustrated toaster the
+                  slot above ("Choose or drop a .docx") already chooses the
+                  document, so this link appears only once one is loaded,
+                  as "Replace document". The plain layout has no slot art
+                  and keeps it throughout. */}
+              {(plainView || m.filename) && (
+                <button
+                  className="od-link-key"
+                  type="button"
+                  onClick={() => file.current?.click()}
+                >
+                  {m.filename ? "Replace document" : "Choose document"}
+                </button>
+              )}
               {m.filename && (
                 <>
                   <span>

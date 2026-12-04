@@ -571,6 +571,7 @@ describe('owner request 2026-12-04 — the playbook window opens the styled pick
     await mount();
     expect(isPlain()).toBe(true);
     expect(screen.getByRole('button', { name: /browse playbooks/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^choose document$/i })).toBeInTheDocument();
 
     // A pointer press on the select is left to the browser: no dialog opens.
     fireEvent.pointerDown(screen.getByTestId('review-playbook-dial'), { button: 0 });
@@ -584,18 +585,24 @@ describe('owner request 2026-12-04 — the playbook window opens the styled pick
     expect(isPlain()).toBe(false);
 
     expect(screen.queryByRole('button', { name: /browse playbooks/i })).toBeNull();
+    // The slot above the toaster already chooses the document, so the link
+    // below it waits until there is one to replace.
+    expect(screen.queryByRole('button', { name: /^choose document$/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /choose or drop a \.docx/i })).toBeInTheDocument();
 
     const dial = screen.getByTestId('review-playbook-dial');
     // The native select is still the keyboard and screen-reader control.
     expect(dial.tagName).toBe('SELECT');
     expect(dial).toHaveAccessibleName('Playbook type');
 
-    // A secondary-button press is left alone.
+    // A secondary-button press is left alone, and so is a touch: a phone
+    // keeps its own picker, and a touch may be the start of a scroll.
     fireEvent.pointerDown(dial, { button: 2 });
+    fireEvent.pointerDown(dial, { button: 0, pointerType: 'touch' });
     expect(screen.queryByRole('dialog')).toBeNull();
 
     // A primary press opens the styled picker instead of the native list.
-    const pressed = fireEvent.pointerDown(dial, { button: 0 });
+    const pressed = fireEvent.pointerDown(dial, { button: 0, pointerType: 'mouse' });
     expect(pressed).toBe(false); // default prevented
     const overlay = await screen.findByRole('dialog');
     expect(within(overlay).getByText(/choose the playbook to apply/i)).toBeInTheDocument();

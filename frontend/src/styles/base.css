@@ -234,11 +234,13 @@ input[type='reset'] {
    buttons are photographed keys and invisible hit areas laid over the art,
    so the accent fill below painted solid orange rectangles over the receipt
    printer, the slot and the dial on hover. The console sets its own pointer
-   cursor and key hover in orbit-diner/orbit.css. */
-button:not(.od-console *):hover,
-input[type='button']:not(.od-console *):hover,
-input[type='submit']:not(.od-console *):hover,
-input[type='reset']:not(.od-console *):hover {
+   cursor and key hover in orbit-diner/orbit.css. The `:where()` keeps this
+   rule at its old (0,1,1) specificity, so component hovers such as
+   `.ct-tab-bar__tab:hover` still win. */
+button:not(:where(.od-console *)):hover,
+input[type='button']:not(:where(.od-console *)):hover,
+input[type='submit']:not(:where(.od-console *)):hover,
+input[type='reset']:not(:where(.od-console *)):hover {
   background: var(--ct-accent-strong);
   border-color: var(--ct-accent-strong);
 }
