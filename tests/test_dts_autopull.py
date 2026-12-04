@@ -48,7 +48,7 @@ PATH, and pin:
      it verifies is the one this box pulled.
  14. A healthy rollout is recorded only when each running container's image
      digest (its image ID, looked up in the local RepoDigests) is the digest
-     this run pulled and verified (#212). A same-revision republish, a digest
+     this run pulled (#212). A same-revision republish, a digest
      of another repository, an unresolvable image or a missing container rolls
      back like an unhealthy rollout.
 
@@ -88,7 +88,12 @@ case "$1" in
       *RepoDigests*) cat "$FAKE/$(key "$img").digests" ;;
       *Labels*) cat "$FAKE/$(key "$img").rev" 2>/dev/null; echo ;;
     esac ;;
-  ps) cat "$FAKE/ps" 2>/dev/null; exit 0 ;;
+  ps)
+    # ps_late, when present, replaces ps from the third call on: the first two
+    # are rollout_is_up's (one per watched image), the rest the digest pass's.
+    n=$(( $(cat "$FAKE/ps.count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/ps.count"
+    if [ "$n" -gt 2 ] && [ -e "$FAKE/ps_late" ]; then cat "$FAKE/ps_late"; else cat "$FAKE/ps" 2>/dev/null; fi
+    exit 0 ;;
   inspect)
     case "$3" in
       '{{.Image}}') cat "$FAKE/imageid.${*: -1}" 2>/dev/null; echo ;;
@@ -291,6 +296,12 @@ class AutopullBehaviour(unittest.TestCase):
             f"{BACKEND} sha256:b2\n{FRONTEND} sha256:f2\n",
         )
 
+    def test_enforce_without_verification_warns_at_startup(self) -> None:
+        self.initialise()
+        self.publish_b()
+        result = self.box.run(AUTOPULL_COSIGN="enforce", AUTOPULL_VERIFY_SECONDS="0")
+        self.assertIn("AUTOPULL_COSIGN=enforce with AUTOPULL_VERIFY_SECONDS=0", result.stdout)
+
     def test_mixed_revisions_defer(self) -> None:
         self.initialise()
         before = self.box.state.read_text(encoding="utf-8")
@@ -385,7 +396,7 @@ class AutopullBehaviour(unittest.TestCase):
         self.assert_rolled_back(self.box.run())
 
     # The digest check (#212): healthy at the right revision is not enough,
-    # the containers must run the digest this run pulled and verified.
+    # the containers must run the digest this run pulled.
 
     def test_running_digests_matching_the_verified_ones_are_recorded(self) -> None:
         self.initialise()
@@ -398,7 +409,7 @@ class AutopullBehaviour(unittest.TestCase):
         )
         result = self.box.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("on the verified digest", result.stdout)
+        self.assertIn("on the pulled digest", result.stdout)
         self.assertEqual(len(self.box.curl_calls()), 1, "no rollback restart")
         self.assertIn("sha256:b2", self.box.state.read_text(encoding="utf-8"))
         self.assertFalse(self.box.bad.exists())
@@ -413,7 +424,7 @@ class AutopullBehaviour(unittest.TestCase):
         self.box.run_image(f"backend-{UUID}", f"{backend}@sha256:b2-republished\n")
         result = self.box.run()
         self.assert_rolled_back(result)
-        self.assertIn("not on the digest that was pulled and verified", result.stdout)
+        self.assertIn("not on the digest that was pulled", result.stdout)
         self.assertIn(f"backend-{UUID} is not running {backend}@sha256:b2", result.stdout)
 
     def test_a_digest_of_another_repository_does_not_count(self) -> None:
@@ -430,13 +441,25 @@ class AutopullBehaviour(unittest.TestCase):
         (self.box.fake / f"imageid.frontend-{UUID}").unlink()
         self.assert_rolled_back(self.box.run())
 
-    def test_a_missing_container_is_never_recorded_as_verified(self) -> None:
+    def test_a_missing_container_is_never_recorded_end_to_end(self) -> None:
         self.initialise()
         self.publish_b()
         self.box.serve("b" * 40)
         (self.box.fake / "ps").write_text(f"frontend-{UUID}\t{FRONTEND}\n", encoding="utf-8")
         result = self.box.run()
         self.assert_rolled_back(result)
+        self.assertIn("sha256:b1", self.box.state.read_text(encoding="utf-8"))
+
+    def test_a_container_that_vanishes_before_the_digest_pass_rolls_back(self) -> None:
+        # Reaches the digest pass's own "no running container" branch:
+        # rollout_is_up sees both containers, the digest pass sees only one.
+        self.initialise()
+        self.publish_b()
+        self.box.serve("b" * 40)
+        (self.box.fake / "ps_late").write_text(f"backend-{UUID}\t{BACKEND}\n", encoding="utf-8")
+        result = self.box.run()
+        self.assert_rolled_back(result)
+        self.assertIn(f"no running container for {FRONTEND}", result.stdout)
         self.assertIn("sha256:b1", self.box.state.read_text(encoding="utf-8"))
 
     def test_digest_mismatch_is_held_like_any_failed_rollout(self) -> None:

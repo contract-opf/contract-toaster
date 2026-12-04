@@ -36,17 +36,17 @@
 #      every watched image runs in this service's containers at the new
 #      revision, and each container is healthy (or has no healthcheck).
 #      Then compare the image digest each of those containers actually runs
-#      with the digest this run pulled (and cosign-verified): Coolify pulls
-#      the TAG itself, so a same-revision republish, or a click on Coolify's
-#      own "Restart (pull latest)", could otherwise run an image nobody
-#      verified. Only when every digest matches, record the new digests.
-#   6. Not up in time, or running a different digest: ROLL BACK. Re-tag the watched refs to the digests last
-#      rolled out (still in the local image store) and restart WITHOUT
-#      pulling, so Coolify recreates the containers from them. The pulled
-#      digests go in "${STATE_FILE}.bad": later runs hold at the previous revision
-#      (re-tagging after each pull, so a manual Coolify restart does not pick
-#      the bad image up again) until a newer image is published. Delete that
-#      file to retry the same image.
+#      with the digest this run pulled (and, under AUTOPULL_COSIGN=enforce,
+#      cosign-verified): Coolify pulls the TAG itself, so a same-revision
+#      republish, or a click on Coolify's own "Restart (pull latest)", could
+#      otherwise run an image nobody verified. Only when every digest matches, record the new digests.
+#   6. Not up in time, or running a different digest: ROLL BACK. Re-tag the
+#      watched refs to the digests last rolled out (still in the local image
+#      store) and restart WITHOUT pulling, so Coolify recreates the containers
+#      from them. The pulled digests go in "${STATE_FILE}.bad": later runs
+#      hold at the previous revision (re-tagging after each pull, so a manual
+#      Coolify restart does not pick the bad image up again) until a newer
+#      image is published. Delete that file to retry the same image.
 #
 # Configuration comes from the environment (the systemd unit reads
 # /etc/coolify-autopull.env; see coolify-autopull.env.example):
@@ -57,7 +57,9 @@
 #   AUTOPULL_STATE_FILE      default /var/lib/coolify-autopull/deployed
 #   AUTOPULL_VERIFY_SECONDS  default 420; how long a rollout may take to come
 #                            up healthy before it is rolled back. 0 turns
-#                            verification and rollback off.
+#                            verification and rollback off, and with them the
+#                            running-digest check of step 5 (under
+#                            AUTOPULL_COSIGN=enforce the run warns about it).
 #   AUTOPULL_VERIFY_INTERVAL default 10; seconds between checks
 #   AUTOPULL_GITHUB_REPO     optional; <owner>/<repo> whose main every new
 #                            revision must be on before it rolls out
@@ -128,6 +130,12 @@ on_exit() {
   fi
 }
 trap on_exit EXIT
+
+# The digest check shares the verification switch: with it off, enforce gates
+# only what is chosen for rollout, not what the containers end up running.
+if [ "${COSIGN_MODE}" = enforce ] && [ "${VERIFY_SECONDS}" -eq 0 ]; then
+  log "WARNING: AUTOPULL_COSIGN=enforce with AUTOPULL_VERIFY_SECONDS=0: running image digests are not checked"
+fi
 
 # A typo here must not quietly leave the box on a weaker setting than the
 # operator meant, so an unknown value stops the run (and the heartbeat says so).
@@ -431,11 +439,11 @@ deadline=$((SECONDS + VERIFY_SECONDS))
 while :; do
   if rollout_is_up; then
     if ! running_digests_match; then
-      log "revision ${revision:-unknown} is up but not on the digest that was pulled and verified (${digest_problem}); rolling back"
+      log "revision ${revision:-unknown} is up but not on the digest that was pulled (${digest_problem}); rolling back"
       roll_back
     fi
     record
-    log "rolled forward to ${revision:-unknown}; every watched container is up and healthy, on the verified digest"
+    log "rolled forward to ${revision:-unknown}; every watched container is up and healthy, on the pulled digest"
     exit 0
   fi
   [ "${SECONDS}" -lt "${deadline}" ] || break
