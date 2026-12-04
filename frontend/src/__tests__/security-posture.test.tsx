@@ -63,8 +63,11 @@ import { DEFAULT_PLAYBOOKS, findReviewResult, pressSubmit } from './support/cons
 //
 // KNOWN LIMITS (out of scope here; eslint.config.js's posture block covers
 // some): `eval` / `new Function` / `import()` of computed code, `cookieStore`,
-// the Cache API (`caches`), and storage reached through a function's return
-// value or a class field rather than a tracked name.
+// the Cache API (`caches`), storage reached through a function's return value
+// or a class field rather than a tracked name, and enumeration or reflection
+// on the global object (`Object.entries(window)`, `Reflect.get(window, k)`;
+// the bare `window` argument is reported as an escape, but a wrapper that
+// obtains the global some other way is not), and `iframe.contentWindow`.
 // ---------------------------------------------------------------------------
 const STORAGE_NAMES = new Set(['localStorage', 'sessionStorage']);
 const STORAGE_READ_MEMBERS = new Set(['getItem', 'removeItem', 'clear', 'key', 'length']);
@@ -230,8 +233,23 @@ function findStorageAccesses(source: string, fileName: string): StorageFinding[]
   // -- storage-valued expressions -------------------------------------------
   const aliases = new Set<string>(); // names bound to a storage object
   const globalAliases = new Set<string>(); // names bound to window/globalThis/self
+  const isLogicalOp = (k: ts.SyntaxKind): boolean =>
+    k === ts.SyntaxKind.BarBarToken ||
+    k === ts.SyntaxKind.QuestionQuestionToken ||
+    k === ts.SyntaxKind.AmpersandAmpersandToken;
   const isGlobalObject = (e: ts.Expression): boolean => {
     const x = strip(e);
+    // The SSR guard `typeof window !== 'undefined' ? window : undefined`, and
+    // `window || x`, `x ?? window`, `(0, window)`, `a = b = window`.
+    if (ts.isConditionalExpression(x))
+      return isGlobalObject(x.whenTrue) || isGlobalObject(x.whenFalse);
+    if (ts.isBinaryExpression(x)) {
+      const op = x.operatorToken.kind;
+      if (isLogicalOp(op)) return isGlobalObject(x.left) || isGlobalObject(x.right);
+      if (op === ts.SyntaxKind.CommaToken || op === ts.SyntaxKind.EqualsToken) {
+        return isGlobalObject(x.right);
+      }
+    }
     if (ts.isIdentifier(x)) return GLOBAL_OBJECT_NAMES.has(x.text) || globalAliases.has(x.text);
     if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) {
       const k = memberKey(x);
@@ -244,10 +262,6 @@ function findStorageAccesses(source: string, fileName: string): StorageFinding[]
     }
     return false;
   };
-  const isLogicalOp = (k: ts.SyntaxKind): boolean =>
-    k === ts.SyntaxKind.BarBarToken ||
-    k === ts.SyntaxKind.QuestionQuestionToken ||
-    k === ts.SyntaxKind.AmpersandAmpersandToken;
   // The object itself: a bare name, an alias, or `<global>.localStorage` /
   // `<global>['localStorage']` / `<global>[area]`.
   const isStorageValue = (e: ts.Expression): boolean => {
@@ -424,6 +438,67 @@ function findStorageAccesses(source: string, fileName: string): StorageFinding[]
     report(cur, `${label} escapes (passed, returned, stored or otherwise used); fail closed`);
   };
 
+  // A bare reference to the global object (or an alias of it) that is passed,
+  // returned, stored or exported escapes tracking: fail closed. Only the three
+  // names that cannot be an ordinary local (`window`, `globalThis`, `self`)
+  // plus tracked aliases are checked; `parent`/`top`/`frames`/`global` are
+  // common local names and are only followed as bases of member access.
+  const GLOBAL_ESCAPE_NAMES = new Set(['window', 'globalThis', 'self']);
+  const checkGlobalUse = (node: ts.Expression): void => {
+    let cur: ts.Node = node;
+    for (;;) {
+      const q = cur.parent;
+      if (isWrapper(q)) cur = q;
+      else if (ts.isConditionalExpression(q) && q.condition !== cur) cur = q;
+      else if (
+        ts.isBinaryExpression(q) &&
+        (isLogicalOp(q.operatorToken.kind) ||
+          (q.operatorToken.kind === ts.SyntaxKind.CommaToken && q.right === cur) ||
+          (q.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            q.right === cur &&
+            ts.isIdentifier(q.left)))
+      ) {
+        cur = q;
+      } else break;
+    }
+    const p = cur.parent;
+    if (
+      (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) &&
+      p.expression === cur
+    )
+      return;
+    if (
+      ts.isTypeOfExpression(p) ||
+      ts.isVoidExpression(p) ||
+      ts.isExpressionStatement(p) ||
+      ts.isIfStatement(p) ||
+      ts.isConditionalExpression(p) ||
+      (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken)
+    ) {
+      return;
+    }
+    if (ts.isBinaryExpression(p)) {
+      const k = p.operatorToken.kind;
+      if (k === ts.SyntaxKind.InKeyword && p.right === cur) return;
+      if (
+        k === ts.SyntaxKind.EqualsEqualsToken ||
+        k === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        k === ts.SyntaxKind.ExclamationEqualsToken ||
+        k === ts.SyntaxKind.ExclamationEqualsEqualsToken
+      ) {
+        return;
+      }
+      if (k === ts.SyntaxKind.EqualsToken && p.right === cur && ts.isIdentifier(p.left)) return;
+    }
+    if ((ts.isVariableDeclaration(p) || ts.isParameter(p)) && p.initializer === cur) {
+      if (ts.isIdentifier(p.name) || ts.isObjectBindingPattern(p.name)) return; // alias / destructure, tracked
+    }
+    report(
+      cur,
+      `global object ${node.getText(sf)} escapes (passed, returned, stored or exported); fail closed`,
+    );
+  };
+
   // -- walk -----------------------------------------------------------------
   const isReferencePosition = (id: ts.Identifier): boolean => {
     const p = id.parent;
@@ -486,6 +561,7 @@ function findStorageAccesses(source: string, fileName: string): StorageFinding[]
     if (ts.isIdentifier(n) && isReferencePosition(n)) {
       if (n.text === 'indexedDB') report(n, 'indexedDB use');
       else if (STORAGE_NAMES.has(n.text) || aliases.has(n.text)) checkStorageUse(n);
+      else if (GLOBAL_ESCAPE_NAMES.has(n.text) || globalAliases.has(n.text)) checkGlobalUse(n);
     }
     // `const { indexedDB: db, [k]: x, ...rest } = window`
     if (
@@ -1067,6 +1143,63 @@ describe('AST storage scan — controls (issue #116)', () => {
       src: "const m = 'getItem'; function f(m: string) { localStorage[m]('k', 'v'); }",
       rawMisses: true,
     },
+    // Re-review of #232: conditional/logical/comma forms of the global object.
+    'SSR guard ternary used through optional chaining': {
+      src: "const w = typeof window !== 'undefined' ? window : undefined; w?.localStorage['setItem']('ct:token', t);",
+      rawMisses: true,
+    },
+    'ternary global, else branch': {
+      src: 'const w = ok ? undefined : globalThis; w.localStorage.token = t;',
+      rawMisses: true,
+    },
+    'global through ||': {
+      src: 'const w = window || self; w.sessionStorage.token = t;',
+      rawMisses: true,
+    },
+    'global through ??': {
+      src: 'const w = maybe ?? window; w.localStorage.token = t;',
+      rawMisses: true,
+    },
+    'global through &&': {
+      src: "const w = typeof window !== 'undefined' && window; (w as any).localStorage.token = t;",
+      rawMisses: true,
+    },
+    'global through the comma operator': {
+      src: 'const w = (0, window); w.localStorage.token = t;',
+      rawMisses: true,
+    },
+    'global through chained assignment': {
+      src: 'let a, b; a = b = window; a.localStorage.token = t;',
+      rawMisses: true,
+    },
+    'inline conditional global base': {
+      src: '(ok ? window : self).localStorage.token = t;',
+      rawMisses: true,
+    },
+    // Re-review of #232: the global object escaping (fail closed).
+    'window passed to a function': { src: 'persist(window);', rawMisses: true },
+    'window stored in an object literal': { src: 'const o = { w: window };', rawMisses: true },
+    'window shorthand property': { src: 'const o = { window };', rawMisses: true },
+    'window stored in an array': { src: 'const a = [window];', rawMisses: true },
+    'class field holding window': { src: 'class C { w = window; }', rawMisses: true },
+    'export default window': { src: 'export default window;', rawMisses: true },
+    'globalThis returned from an arrow function': {
+      src: 'export const g = () => globalThis;',
+      rawMisses: true,
+    },
+    'globalThis returned from a function': {
+      src: 'function g() { return globalThis; }',
+      rawMisses: true,
+    },
+    'window in module.exports': {
+      src: 'module.exports = { w: window };',
+      rawMisses: true,
+    },
+    'window assigned to a property': { src: 'holder.w = window;', rawMisses: true },
+    'global alias passed to a function': {
+      src: 'const w = window; persist(w);',
+      rawMisses: true,
+    },
     'JSX file': {
       src: 'export const A = () => { const s = localStorage; s.setItem("k","v"); return <i />; };',
       rawMisses: true,
@@ -1121,6 +1254,10 @@ describe('AST storage scan — controls (issue #116)', () => {
       'const w = window as any; w.localStorage.getItem("k"); w.document.cookie;',
     'exported function that merely uses storage reads internally':
       'export function read(): string | null { return localStorage.getItem("k"); }',
+    'ordinary uses of the global object':
+      "const ok = typeof window !== 'undefined' && window === globalThis; window.addEventListener('x', () => {}); const w = window; w.setTimeout(() => {}, 0); if (window) { void self; }",
+    'SSR guard ternary used only for non-storage members':
+      "const w = typeof window !== 'undefined' ? window : undefined; w?.localStorage.getItem('k'); w?.addEventListener('x', () => {});",
     'key variable that is a never-reassigned const': "const m = 'getItem'; localStorage[m]('k');",
   };
   for (const [name, src] of Object.entries(negatives)) {
