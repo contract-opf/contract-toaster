@@ -34,15 +34,19 @@
 #      the next run.
 #   5. Accepted is not the same as up. Wait (AUTOPULL_VERIFY_SECONDS) until
 #      every watched image runs in this service's containers at the new
-#      revision, and each container is healthy (or has no healthcheck). Only
-#      then record the new digests.
-#   6. Not up in time: ROLL BACK. Re-tag the watched refs to the digests last
-#      rolled out (still in the local image store) and restart WITHOUT
-#      pulling, so Coolify recreates the containers from them. The bad digests
-#      go in "${STATE_FILE}.bad": later runs hold at the previous revision
-#      (re-tagging after each pull, so a manual Coolify restart does not pick
-#      the bad image up again) until a newer image is published. Delete that
-#      file to retry the same image.
+#      revision, and each container is healthy (or has no healthcheck).
+#      Then compare the image digest each of those containers actually runs
+#      with the digest this run pulled (and, under AUTOPULL_COSIGN=enforce,
+#      cosign-verified): Coolify pulls the TAG itself, so a same-revision
+#      republish, or a click on Coolify's own "Restart (pull latest)", could
+#      otherwise run an image nobody verified. Only when every digest matches, record the new digests.
+#   6. Not up in time, or running a different digest: ROLL BACK. Re-tag the
+#      watched refs to the digests last rolled out (still in the local image
+#      store) and restart WITHOUT pulling, so Coolify recreates the containers
+#      from them. The pulled digests go in "${STATE_FILE}.bad": later runs
+#      hold at the previous revision (re-tagging after each pull, so a manual
+#      Coolify restart does not pick the bad image up again) until a newer
+#      image is published. Delete that file to retry the same image.
 #
 # Configuration comes from the environment (the systemd unit reads
 # /etc/coolify-autopull.env; see coolify-autopull.env.example):
@@ -53,7 +57,9 @@
 #   AUTOPULL_STATE_FILE      default /var/lib/coolify-autopull/deployed
 #   AUTOPULL_VERIFY_SECONDS  default 420; how long a rollout may take to come
 #                            up healthy before it is rolled back. 0 turns
-#                            verification and rollback off.
+#                            verification and rollback off, and with them the
+#                            running-digest check of step 5 (under
+#                            AUTOPULL_COSIGN=enforce the run warns about it).
 #   AUTOPULL_VERIFY_INTERVAL default 10; seconds between checks
 #   AUTOPULL_GITHUB_REPO     optional; <owner>/<repo> whose main every new
 #                            revision must be on before it rolls out
@@ -124,6 +130,12 @@ on_exit() {
   fi
 }
 trap on_exit EXIT
+
+# The digest check shares the verification switch: with it off, enforce gates
+# only what is chosen for rollout, not what the containers end up running.
+if [ "${COSIGN_MODE}" = enforce ] && [ "${VERIFY_SECONDS}" -eq 0 ]; then
+  log "WARNING: AUTOPULL_COSIGN=enforce with AUTOPULL_VERIFY_SECONDS=0: running image digests are not checked"
+fi
 
 # A typo here must not quietly leave the box on a weaker setting than the
 # operator meant, so an unknown value stops the run (and the heartbeat says so).
@@ -354,6 +366,69 @@ record() {
   rm -f "${BAD_FILE}"
 }
 
+# The running, non-exited containers of THIS service made from a watched ref
+# (one name per line). Same selection rollout_is_up uses.
+service_containers() {
+  local name ref state
+  while IFS=$'\t' read -r name ref; do
+    [ "${ref}" = "$1" ] || continue
+    [[ "${name}" == *"-${COOLIFY_SERVICE_UUID}" ]] || continue
+    IFS='|' read -r _ _ state < <(docker inspect --format \
+      "{{index .Config.Labels \"${REVISION_LABEL}\"}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.Status}}" \
+      "${name}")
+    [ "${state}" = "running" ] || continue
+    printf '%s\n' "${name}"
+  done < <(docker ps --format '{{.Names}}{{"\t"}}{{.Image}}')
+}
+
+# After the rollout reports up: does every running container run the digest
+# this run pulled (and verified)? rollout_is_up compares only the revision
+# label, which a republish of the same commit leaves unchanged. A container's
+# `.Image` is its image ID; the local image with that ID lists the registry
+# digests it was pulled as. Sets digest_problem and returns 1 on the first
+# container that is unresolvable or running another digest, or when a watched
+# image has no running container.
+digest_problem=""
+running_digests_match() {
+  local image digest repo name id want found
+  while read -r image digest; do
+    [ -n "${image}" ] || continue
+    repo="$(repo_of "${image}")"
+    want="${repo}@${digest}"
+    found=0
+    while read -r name; do
+      [ -n "${name}" ] || continue
+      found=1
+      id="$(docker inspect --format '{{.Image}}' "${name}")" || id=""
+      if [ -z "${id}" ] || ! docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${id}" \
+            | grep -qxF -- "${want}"; then
+        digest_problem="${name} is not running ${want}"
+        return 1
+      fi
+    done < <(service_containers "${image}")
+    if [ "${found}" -eq 0 ]; then
+      digest_problem="no running container for ${image}"
+      return 1
+    fi
+  done <<<"${current}"
+}
+
+# Not-up and wrong-digest rollouts end the same way: mark the pulled digests
+# bad, re-tag the previous ones and restart WITHOUT pulling.
+roll_back() {
+  printf '%s' "${current}" > "${BAD_FILE}"
+  if ! retag_previous; then
+    log "ROLLBACK FAILED: the previous images are no longer on this box; ${revision:-unknown} is still running"
+    exit 1
+  fi
+  code="$(coolify_restart false)"
+  case "${code}" in
+    2??) log "rolled back to the previous images (HTTP ${code}); ${revision:-unknown} is marked bad" ;;
+    *) log "ROLLBACK FAILED: Coolify refused the restart (HTTP ${code:-none}); ${revision:-unknown} is still running" ;;
+  esac
+  exit 1
+}
+
 if [ "${VERIFY_SECONDS}" -eq 0 ]; then
   record
   log "rolled forward to ${revision:-unknown} (not verified: AUTOPULL_VERIFY_SECONDS=0)"
@@ -363,8 +438,12 @@ fi
 deadline=$((SECONDS + VERIFY_SECONDS))
 while :; do
   if rollout_is_up; then
+    if ! running_digests_match; then
+      log "revision ${revision:-unknown} is up but not on the digest that was pulled (${digest_problem}); rolling back"
+      roll_back
+    fi
     record
-    log "rolled forward to ${revision:-unknown}; every watched container is up and healthy"
+    log "rolled forward to ${revision:-unknown}; every watched container is up and healthy, on the pulled digest"
     exit 0
   fi
   [ "${SECONDS}" -lt "${deadline}" ] || break
@@ -372,14 +451,4 @@ while :; do
 done
 
 log "revision ${revision:-unknown} did not come up healthy within ${VERIFY_SECONDS}s; rolling back"
-printf '%s' "${current}" > "${BAD_FILE}"
-if ! retag_previous; then
-  log "ROLLBACK FAILED: the previous images are no longer on this box; ${revision:-unknown} is still running"
-  exit 1
-fi
-code="$(coolify_restart false)"
-case "${code}" in
-  2??) log "rolled back to the previous images (HTTP ${code}); ${revision:-unknown} is marked bad" ;;
-  *) log "ROLLBACK FAILED: Coolify refused the restart (HTTP ${code:-none}); ${revision:-unknown} is still running" ;;
-esac
-exit 1
+roll_back
