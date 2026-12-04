@@ -180,7 +180,9 @@ class Box:
             self.container(name, revision, health, state)
             # By default each container runs exactly what is published now.
             published = self.fake / f"{self.key(image)}.digests"
-            self.run_image(name, published.read_text(encoding="utf-8") if published.exists() else "")
+            self.run_image(
+                name, published.read_text(encoding="utf-8") if published.exists() else ""
+            )
 
     def container(self, name: str, revision: str, health: str, state: str) -> None:
         (self.fake / f"inspect.{name}").write_text(f"{revision}|{health}|{state}", encoding="utf-8")
