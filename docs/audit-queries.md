@@ -102,9 +102,11 @@ admin-wide read of `reviews` outside this endpoint — admin listing, pipeline h
 retention preview/sweep/holds, legal triage — which query the `status-index` GSI (`status`
 partition key, `created_at` sort key) one status at a time with a full `LastEvaluatedKey`
 loop; `tests/test_reviews_no_scan.py` is the call-logging gate that keeps them scan-free.
-Across every other table, `tests/test_no_live_path_scans_118.py` is a source-level gate: any
-`.scan` under `backend/src` fails unless it is in that file's allowlist with a reason, and the
-three known unbounded scans (`users`, daily spend, playbook versions) are recorded there as debt.
+Across every other table, `tests/test_no_live_path_scans_118.py` is a source-level gate over
+`backend/src` and `scripts/` (not `infra/lambda`): any `.scan`, PartiQL `execute_statement` /
+`batch_execute_statement` / `execute_transaction`, or scan paginator fails unless it is in that
+file's allowlist with a reason, bounded entries must keep a `Limit=`, and the three known
+unbounded scans (`users`, daily spend, playbook versions) are recorded there as debt.
 
 `playbook_request_changes` filters on `decision`, which no index covers, so it reads the
 newest `AUDIT_QUERY_MAX_LIMIT` reviews under the version — the same cap the catalogue index
