@@ -3,10 +3,16 @@ name: no-coauthor-trailers-gate
 # Issue #146: CLAUDE.md's hard rule "No co-author trailers in commit messages"
 # is enforced here. tests/lint-no-coauthor-trailers.py scans every commit
 # message on origin/main..HEAD. scripts/check.sh also runs it (its loop picks
-# up tests/lint-*.py); this workflow blocks pull requests independently.
+# up tests/lint-*.py); this workflow blocks pushes and pull requests
+# independently. CI is set by Actions, so a missing origin/main fails closed.
 
 on:
+  push:
+    branches: ["**"]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   no-coauthor-trailers:

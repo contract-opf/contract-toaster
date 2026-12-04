@@ -6,21 +6,26 @@ by nothing. This gate makes the next one fail before it lands.
 
 Modes
 -----
-  (no args)  Scan every commit message on `origin/main..HEAD` when that range
-             is non-empty, and `.git/COMMIT_EDITMSG` when present.
-  --stdin    Scan one message read from stdin.
+  (no args)              Scan every commit message on `origin/main..HEAD`.
+  --stdin                Scan one message read from stdin.
+  --commit-msg-file PATH Scan one message file (for a commit-msg hook); text
+                         from the `git commit -v` scissors line on is ignored.
 
 A trailer is a line that, after optional leading whitespace, starts with
-`Co-Authored-By:` (any case). `#` comment lines (COMMIT_EDITMSG's template
-text) are ignored. History already on main is never rescanned: the two
-pre-existing offenders sit outside `origin/main..HEAD`.
+`Co-Authored-By:` (any case). `#` comment lines are ignored. Commits already
+on main are never rescanned, so the offenders in history stay out of scope.
 
-Exit codes: 0 = clean, 1 = a trailer was found (or the self-test failed),
-2 = the commit range could not be read.
+If `origin/main` does not exist the range cannot be computed: locally that
+prints SKIP and exits 0; with the `CI` environment variable set it exits 2, so
+a misconfigured CI checkout fails closed.
+
+Exit codes: 0 = clean (or skipped locally), 1 = a trailer was found (or the
+self-test failed), 2 = the commit range could not be read.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -28,15 +33,18 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 TRAILER_RE = re.compile(r"^[ \t]*co-authored-by[ \t]*:", re.IGNORECASE)
+SCISSORS = "# ------------------------ >8 ------------------------"
 
 
 def find_trailers(message: str) -> list[int]:
     """1-based line numbers of Co-Authored-By trailers in one message."""
-    return [
-        n
-        for n, line in enumerate(message.splitlines(), 1)
-        if not line.lstrip().startswith("#") and TRAILER_RE.match(line)
-    ]
+    hits = []
+    for n, line in enumerate(message.splitlines(), 1):
+        if line.rstrip() == SCISSORS:
+            break
+        if not line.lstrip().startswith("#") and TRAILER_RE.match(line):
+            hits.append(n)
+    return hits
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -50,8 +58,6 @@ def _git(*args: str) -> subprocess.CompletedProcess[str]:
 
 def range_messages() -> list[tuple[str, str]] | None:
     """(sha, message) for origin/main..HEAD, [] if empty, None if unreadable."""
-    if _git("rev-parse", "--verify", "--quiet", "origin/main").returncode != 0:
-        return []  # no origin/main ref (e.g. a bare tarball): nothing to scan
     shas = _git("rev-list", "origin/main..HEAD")
     if shas.returncode != 0:
         return None
@@ -64,6 +70,10 @@ def range_messages() -> list[tuple[str, str]] | None:
     return out
 
 
+def has_base() -> bool:
+    return _git("rev-parse", "--verify", "--quiet", "origin/main").returncode == 0
+
+
 def self_test() -> bool:
     bad = "fix: x\n\nCo-Authored-By: A <a@b.c>\n"
     ok = "fix: x\n\nMentions Co-Authored-By in prose, not as a trailer.\n"
@@ -72,6 +82,7 @@ def self_test() -> bool:
         and find_trailers("x\n\nco-authored-by: A <a@b.c>") == [3]
         and find_trailers(ok) == []
         and find_trailers("# Co-Authored-By: template comment\n") == []
+        and find_trailers(f"x\n{SCISSORS}\nCo-Authored-By: A <a@b.c>\n") == []
     )
 
 
@@ -86,22 +97,34 @@ def main(argv: list[str]) -> int:
             return 1
         print("PASS: no Co-Authored-By trailer")
         return 0
+    if "--commit-msg-file" in argv:
+        i = argv.index("--commit-msg-file")
+        if i + 1 >= len(argv):
+            print("ERROR: --commit-msg-file needs a PATH")
+            return 2
+        text = Path(argv[i + 1]).read_text(errors="replace")
+        hits = find_trailers(text)
+        if hits:
+            print(f"FAIL: Co-Authored-By trailer on line(s) {hits}")
+            return 1
+        print("PASS: no Co-Authored-By trailer")
+        return 0
 
-    failures = []
+    if not has_base():
+        if os.environ.get("CI"):
+            print("ERROR: origin/main not found in CI (shallow or misconfigured checkout)")
+            return 2
+        print("SKIP: origin/main not found")
+        return 0
     msgs = range_messages()
     if msgs is None:
         print("ERROR: could not read origin/main..HEAD")
         return 2
-    for sha, text in msgs:
-        if find_trailers(text):
-            failures.append(f"commit {sha[:12]}")
-    edit = REPO / ".git" / "COMMIT_EDITMSG"
-    if edit.is_file() and find_trailers(edit.read_text(errors="replace")):
-        failures.append(".git/COMMIT_EDITMSG")
+    failures = [sha[:12] for sha, text in msgs if find_trailers(text)]
     if failures:
         for f in failures:
             print(
-                f"FAIL: {f} carries a Co-Authored-By trailer "
+                f"FAIL: commit {f} carries a Co-Authored-By trailer "
                 "(CLAUDE.md hard rule); amend the message"
             )
         return 1
