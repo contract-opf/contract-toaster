@@ -995,8 +995,7 @@ export default function ReviewHistory(): React.ReactElement {
                   <th>Documents</th>
                   <th>
                     Our verdict on the toaster&apos;s review
-                    <br />
-                    <small className="ct-muted" data-testid="history-disposition-hint">
+                    <small className="ct-muted ct-th-hint" data-testid="history-disposition-hint">
                       Optional, for tracking quality. Not the other side&apos;s response.
                     </small>
                   </th>
