@@ -45,11 +45,11 @@ needed".
 
 ## How review works: knowledge and precision
 
-Contract Toaster is **type-blind**: adding a new agreement type is data, not
-code — author a playbook (an [OPF](https://github.com/contract-opf/opf)-native
-JSON document), add one entry to `playbooks/registry.json`, and it's
-reviewable. No call site in `backend/src/` or `scripts/` hard-codes a
-playbook name.
+Contract Toaster is **type-blind**: it reviews any agreement type you have an
+[OPF](https://github.com/contract-opf/opf) playbook for. Adding a type is data,
+not code — an administrator uploads the playbook on the **Playbooks** tab and
+activates it (see [Installing your own playbook](#installing-your-own-playbook)).
+No call site in `backend/src/` or `scripts/` hard-codes a playbook name.
 
 Every playbook resolves to one of two review modes:
 
@@ -76,16 +76,19 @@ admin uploads and activates it ([RUNBOOK.md, bootstrap step 10](RUNBOOK.md#day-o
 ## Playbooks
 
 Playbooks are plain data: JSON documents following the [Open Playbook Format
-(OPF)](https://github.com/contract-opf/opf), version 0.6 (the one format this
-repo reads; its pinned schema is `playbooks/opf/playbook.schema-0.6.json`, the
+(OPF)](https://github.com/contract-opf/opf), version 0.6 (the one OPF version
+this repo reads, and the format to write a new playbook in; its pinned schema is `playbooks/opf/playbook.schema-0.6.json`, the
 same file as the `playbook.schema-0.6.json` in
 [contract-opf/opf](https://github.com/contract-opf/opf) and the playbook-engine
 `spec/` directory). `playbooks/schema.json` is the older v1 playbook schema,
-kept for the bundled sample. `playbooks/registry.json` is the single source of truth
-mapping a `playbook_id` to its playbook, anchor-map, section-config, and
-fixtures paths — adding a contract type never requires a code change.
+kept for the bundled sample. `playbooks/registry.json` is the **build-time
+seed** mechanism: it is baked into the image and maps a `playbook_id` to the
+on-disk playbook, anchor-map, section-config and fixtures paths for the
+playbooks that ship with the repo (the default sample and the test fixtures).
+A playbook you upload through the admin UI needs no registry entry — adding a
+contract type never requires a code change or a rebuild.
 
-- **Default:** `synthetic-nda-sample` ("Synthetic NDA Sample") — a clearly
+- **Default:** `synthetic-nda-sample` ("Synthetic NDA Sample", v1 format) — a clearly
   fictional, brand-free NDA playbook, bundled with the image and installed
   and activated automatically on a Docker Compose deployment's first boot
   (see [First run: the shipped playbook](#first-run-the-shipped-playbook)), so
@@ -95,9 +98,14 @@ fixtures paths — adding a contract type never requires a code change.
   — published, corpus-derived OPF playbooks, offered as pedagogical examples of
   the format under that repository's `PLAYBOOK-POLICY.md` (attorney review is
   mandatory; they are not legal advice).
-- **Bring your own:** author a playbook + anchor map (optional, for a
-  precision profile) + section config + fixtures directory, then add one
-  `playbooks/registry.json` entry.
+- **OPF example to upload first:** `playbooks/samples/nda-example.opf.json`
+  — playbook-engine's public, synthetic OPF 0.6 NDA example (byte-identical
+  to the engine's). Upload it to see the OPF path — evidence, precedent and
+  the Floor — on your first run (see
+  [Try the OPF path](#try-the-opf-path-upload-the-example-first)).
+- **Bring your own:** compile an OPF 0.6 playbook from your own agreements
+  with playbook-engine and upload it — see
+  [Installing your own playbook](#installing-your-own-playbook).
 
 ## Architecture, in brief
 
@@ -125,9 +133,10 @@ contract-toaster/
 ├── TRADEMARKS.md                 # name-use grant for the "Contract Toaster" mark
 ├── playbooks/                    # OPF-native playbooks: schema, registry, and playbook data
 │   ├── schema.json               # older v1 playbook schema (the bundled sample's format); OPF 0.6 lives in playbooks/opf/
-│   ├── registry.json             # playbook_id -> artifact paths (add one entry per new agreement type)
+│   ├── registry.json             # build-time seed: playbook_id -> artifact paths for the playbooks shipped in the image
 │   └── samples/
-│       └── synthetic-nda-sample-v1.0.0.json  # default (bundled) playbook -- the worked example in this README
+│       ├── synthetic-nda-sample-v1.0.0.json  # default (seeded) v1 playbook -- the worked example in this README
+│       └── nda-example.opf.json  # OPF 0.6 example to upload first (playbook-engine's synthetic NDA example)
 ├── standard-forms/               # canonical standard-form .docx files and derived anchor maps (precision profile, opt-in)
 │   └── README.md                 # directory guide and build instructions
 ├── scripts/                      # the review pipeline: pure, tested modules (no separate prompts/ or vendor/ tree)
@@ -210,15 +219,72 @@ The shipped playbook is a **fictional, brand-free NDA playbook** — a worked
 example, not legal content, and not anyone's real negotiating position. It
 carries an admin-editable note explaining what it is and where to find more.
 
-### Using your own playbook
+### Try the OPF path: upload the example first
 
-The sample is a normal playbook, not a special case, so it supports the full
-lifecycle through the admin API: upload a new version, activate it, roll back,
-rename it, or remove it outright (removing the last one returns you to the
-empty-shell state).
+The seeded sample is in the older v1 playbook format, so a review against it
+does not exercise what OPF adds: per-deal precedent, the evidence counts
+behind each position, and the Floor (the hard lines the playbook's owner
+signed). To see those on your first run, install the OPF 0.6 example the repo
+ships,
+`playbooks/samples/nda-example.opf.json` (playbook-engine's synthetic NDA
+example: invented parties, not legal content), with the steps in
+[Installing your own playbook](#installing-your-own-playbook). It installs as
+a new playbook, `nda`, beside the seeded sample; activating it does not
+deactivate the sample, and you pick the contract type when you submit a review.
 
-- **More playbooks:** [contract-opf/playbooks](https://github.com/contract-opf/playbooks) — published OPF playbooks (pedagogical examples; see that repository's `PLAYBOOK-POLICY.md`).
-- **Author your own:** write an [OPF](https://github.com/contract-opf/opf) 0.6 JSON document against `playbooks/opf/playbook.schema-0.6.json` (an engine-compiled playbook from [playbook-engine](https://github.com/contract-opf/playbook-engine) already is one), then add one entry to `playbooks/registry.json`. No code change is required to add an agreement type — see [docs/playbook-governance.md](docs/playbook-governance.md) for versioning and approval.
+The bootstrap does not seed this example itself: the seed path reads only v1
+playbooks through `playbooks/registry.json`, and the v1 sample is what the
+offline test suite and the gold fixtures are built on.
+
+### Installing your own playbook
+
+A playbook is one OPF 0.6 file, `playbook.opf.json` (or the single-file
+`playbook.opf.html` bundle the engine writes beside it — both are accepted).
+Installing one needs no code change, no registry entry and no rebuild:
+
+1. Sign in as an administrator and open the **Playbooks** tab.
+2. Choose **Upload new playbook** and drop the file on the form. The
+   playbook's identity comes from the file's `agreement_type`, and the
+   **Version identifier** is read from the file too (its `identity.version`,
+   or today's date and the content hash); you type neither. Add an optional
+   note, then choose **Upload new playbook** again to submit.
+3. The new playbook's **Version history** opens on the uploaded version. An
+   upload is a draft and changes nothing yet: on that version's row choose
+   **Approve & activate**, which records approval of those exact bytes and
+   makes it the version new reviews run against.
+
+To install a **new version of a playbook you already have** (for example after
+recompiling it), open that playbook's **Version history**, choose **Upload
+version**, drop the file, then **Approve & activate** the new row. If you
+upload a file whose `agreement_type` matches an existing playbook through
+**Upload new playbook**, the server refuses and names the playbook to add a
+version to instead. Every playbook — the seeded sample included — supports the
+full lifecycle: upload a version, activate it, roll back, rename it, or remove
+it (removing the last one returns you to the empty-shell state).
+
+These steps are for the Docker Compose target, which runs the real review
+chain. On the AWS target the review stage has not been run end to end and
+cannot yet see an admin-uploaded OPF playbook — it reviews only against the
+playbook checked into the image's registry
+([REVIEW-GUIDE.md](docs/REVIEW-GUIDE.md)).
+
+**Where a playbook comes from.** Contract Toaster consumes playbooks; it does
+not write them, and it is type-blind — any agreement type with an OPF
+playbook is reviewable.
+
+- **Derive one from your own agreements** with
+  [playbook-engine](https://github.com/contract-opf/playbook-engine#derive-a-playbook-from-your-own-agreements),
+  which compiles a folder of your signed agreements into `playbook.opf.json`.
+- **See a published example** at
+  <https://contract-opf.github.io/playbooks/> (source:
+  [contract-opf/playbooks](https://github.com/contract-opf/playbooks);
+  pedagogical examples under that repository's `PLAYBOOK-POLICY.md` —
+  attorney review is mandatory and they are not legal advice).
+- **Author your own:** by hand, write an [OPF](https://github.com/contract-opf/opf) 0.6 JSON document against `playbooks/opf/playbook.schema-0.6.json` if you must; an engine-compiled playbook already conforms.
+
+See [docs/playbook-governance.md](docs/playbook-governance.md) for versioning
+and approval. `playbooks/registry.json` is only the build-time seed for the
+playbooks that ship in the image; you never need to edit it to install one.
 
 Full instructions, what's stubbed, and what to expect are in
 [docs/REVIEW-GUIDE.md](docs/REVIEW-GUIDE.md) and

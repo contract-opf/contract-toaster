@@ -343,6 +343,14 @@ re-derived here (that is `build_digest_v5`, which this repo does not carry); the
 the vendored conformance vectors cover them. With no manifest, `hard_ledger.ledger_gap` makes the
 prompt composition record that the hard-rule ledger is empty rather than leaving it silent.
 
+Intake also enforces one citation rule of OPF-SPEC §4 that the schema cannot express: a validator
+MUST reject a **list citation** (a `clause_path` naming several clauses, e.g. `2, 5, 7`, which a
+text joined from several clauses carries) that also carries a `char_span`, since no single span
+covers a joined text. `opf_integrity.list_citation_span_errors` finds every such citation anywhere
+in the document, and `_validate_doc` refuses it with `OpfCitationError` (pointers only, never the
+`clause_path`) right after the sibling-id check — the same rule as playbook-engine's
+`_check_text_within_span` (`tests/test_opf_list_citation_span.py`).
+
 ### Gate 7 — "approved hashes match the artifacts being promoted"
 
 Gate 7 is now implementable step-by-step:

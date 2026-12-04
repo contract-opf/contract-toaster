@@ -280,7 +280,7 @@ must pass before committing.
      "from_standard_form_hash": "sha256:<old-form-hash>",
      "to_standard_form_hash":   "sha256:<new-form-hash>",
      "reason": "Section renumbered from §8 to §9 in v1.1 to accommodate new Insurance section.",
-     "approved_by": "Marc Mandel, General Counsel",
+     "approved_by": "<name>, General Counsel",
      "approved_at": "2026-XX-XXTXX:XX:XXZ"
    }
    ```
@@ -953,7 +953,7 @@ If a **promotion** fails (the `cdk deploy --context imageDigest=...` step), the 
 If the service is down and no admin is available:
 
 1. Anyone with AWS console access can pause the App Runner service to prevent further damage.
-2. Reach the on-call engineer via `legal-eng@company.com` (owned by Marc Mandel, General Counsel; backup: your IT operations contact on-call). For after-hours P0 outages, send a direct message to the GC and to your IT on-call lead.
+2. Reach the on-call engineer via `legal-eng@company.com` (owned by the legal admin (General Counsel); backup: your IT operations contact on-call). For after-hours P0 outages, send a direct message to the GC and to your IT on-call lead.
 3. If no admin can sign in (lost seed admin, non-active account, Cognito problem), use the **break-glass procedure** below. Do not hand-edit the `users` table with ad-hoc credentials.
 
 ### Break-glass: restoring admin access
@@ -981,7 +981,7 @@ There is no separate "backup" job; the configured retention is the backup.
 **What ships today** (`infra/lib/nested/observability-stack.ts`): the dashboard `contract-toaster-<env>` with real App Runner, Bedrock and Step Functions graphs, and three alarms — `contract-toaster-<env>-apprunner-5xx-rate`, `contract-toaster-<env>-bedrock-invocation-errors` and `contract-toaster-<env>-bedrock-throttles` — publishing to the SNS topic `contract-toaster-alarms-<env>`. The other tiles and alarms below are the target design; the dashboard renders them as placeholder text until the custom metrics behind them exist (**PLANNED**, see [docs/implementation-status.md](docs/implementation-status.md)). The Docker Compose target has none of this; see "Coolify deployments and autopull" for its heartbeat.
 
 - **CloudWatch dashboard.** `contract-toaster-prod` and `contract-toaster-dev`. Tiles: deployed version, request rate, error rate (4xx and 5xx separately), p99 latency, Bedrock invocations per day, cost-to-date, Step Functions stage failures, stale `PENDING`/`RUNNING` reviews, semaphore saturation, abandoned spend reservations, purge deleted/skipped counts, audit-archive stream lag, and **count of failed (`ERROR`) reviews by `reason`** (issue #133 retired the two manual-review states those tiles used to count). The admin **failures queue** (`GET /api/admin/manual-review`) lists every failed review, by reason, so the legal admin can triage them without querying DynamoDB directly.
-- **Alarms.** Configured to email `legal-eng@company.com` (owner: Marc Mandel, General Counsel; subscribers: legal-eng team; cadence: immediate SNS → email on alarm state change) on: App Runner 5xx > 5% for 5 min; Bedrock errors > 0; Cognito sign-in failures spike; cost-to-date exceeds budget threshold; stale review status (PENDING/RUNNING beyond threshold); **any failed (`ERROR`) review that remains unacknowledged for more than 24 hours** (the **PLANNED** `contract-toaster-manual-review-stale` alarm, named for the manual-review statuses issue #133 retired — fires if the failures-queue count is > 0 and the oldest unacknowledged entry exceeds 24 hours, so a 4:55 PM failure does not silently wait overnight); failed/timed-out pipeline stage; abandoned reservation; purge worker error; audit stream lag; denied audit-table mutation; break-glass role assumption; governance retention bypass attempt.
+- **Alarms.** Configured to email `legal-eng@company.com` (owner: the legal admin (General Counsel); subscribers: legal-eng team; cadence: immediate SNS → email on alarm state change) on: App Runner 5xx > 5% for 5 min; Bedrock errors > 0; Cognito sign-in failures spike; cost-to-date exceeds budget threshold; stale review status (PENDING/RUNNING beyond threshold); **any failed (`ERROR`) review that remains unacknowledged for more than 24 hours** (the **PLANNED** `contract-toaster-manual-review-stale` alarm, named for the manual-review statuses issue #133 retired — fires if the failures-queue count is > 0 and the oldest unacknowledged entry exceeds 24 hours, so a 4:55 PM failure does not silently wait overnight); failed/timed-out pipeline stage; abandoned reservation; purge worker error; audit stream lag; denied audit-table mutation; break-glass role assumption; governance retention bypass attempt.
 
 ### Bootstrap alarm acceptance test
 

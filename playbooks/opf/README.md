@@ -33,15 +33,25 @@ that names 0.6 (`scripts/opf_load.py`).
 
 ## Provenance — which engine commit each copy came from
 
-| Vendored artifact | playbook-engine commit | Engine pin (`spec/CHANGELOG.md`) |
+| Vendored artifact | playbook-engine release (commit) | Engine pin (`spec/CHANGELOG.md`) |
 | --- | --- | --- |
-| `playbook.schema-0.6.json` | `c0ef689` | `b2a925811fd661c5d7c11eaa768444fa63764b479c34fff9a50187c580668bf2` |
-| `conformance-0.6/` (manifest + vectors, concatenated) | `c0ef689` | `c5e3828e7d59c961aca2d633b390b3ea536902e7818efe0dd778a0916cf8be96` |
+| `playbook.schema-0.6.json` | `v2.0.0` (`be3a76b`) | `b2a925811fd661c5d7c11eaa768444fa63764b479c34fff9a50187c580668bf2` |
+| `conformance-0.6/` (manifest + vectors, concatenated) | `v2.0.0` (`be3a76b`) | `453c3d3cfacb90578c7b289580169dba3645ba1ee6713417fe0e50c138e16c59` |
 
-The engine announced 0.6 on its epic contract-opf/playbook-engine#245. Until
-this repo vendored it, 0.6 had no consumer and the engine changed it in place;
-vendoring is what freezes it. A later format is a new `opf_version` and a new
-ticket here, never a re-vendor over 0.6.
+The vendored set is byte-identical to the engine's `v2.0.0` tag, and the
+conformance pin above is the one `tests/test_opf_schema_sync.py` checks
+(`UPSTREAM_CONFORMANCE_SHA256`). The engine's public history was rewritten
+before that release, so a commit id recorded here before 2026-11-07 no longer
+resolves; the tag does.
+
+The engine announced 0.6 on its epic contract-opf/playbook-engine#245, and
+this repo's vendoring of it froze the schema. A new format is a new
+`opf_version` and a new ticket here. The one exception so far was an owner
+decision of 2026-11-06: engine 2.0.0 re-stamped conformance vector 014 and
+added vector 015 inside 0.6, without changing the schema, and this repo
+re-vendored the conformance set over 0.6 to match (hence the conformance pin
+moved while the schema pin did not). Any further change inside 0.6 needs the
+same explicit owner decision; the default remains a new `opf_version`.
 
 The conformance set's `README.md` is vendored beside it for the reader but is
 not part of the engine's concatenated pin (manifest + vectors only), so the

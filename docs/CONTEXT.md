@@ -106,11 +106,11 @@ agreement type the tool was built against.
 until a playbook is activated at runtime, and every deployment-specific value
 resolves from context rather than a literal.
 
-**The overlay** — the private Exos-specific layer: real account and domain
-values, the activated playbook bundle, the real gold set, and any Exos-only
-AWS code. Lives in `exos-legal/contract-toaster`. Adding an Exos-only file is
-the overlay's purpose; editing an engine file is a divergence to be fixed
-upstream instead.
+**The overlay** — a deployment's private layer: real account and domain
+values, the activated playbook bundle, the real gold set, and any
+deployment-only AWS code. It lives in a private repository, never in this
+one. Adding a deployment-only file is the overlay's purpose; editing an
+engine file is a divergence to be fixed upstream instead.
 
 **The cut** — publishing by building a fresh-history tree from the private repo
 and landing it on the public one, never by flipping the private repo's

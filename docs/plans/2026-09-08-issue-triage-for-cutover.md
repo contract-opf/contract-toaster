@@ -1,10 +1,8 @@
 # Issue triage for the public cutover
 
 8 September 2026. Every open issue in `exos-legal/contract-toaster` was read in
-full and assigned. Companion to
-[2026-09-08-public-cutover-plan.md](2026-09-08-public-cutover-plan.md); owner
-decisions were carried separately, in an internal decision record that is not
-part of this repository.
+full and assigned. Its companion cutover plan, and the owner decisions, were
+internal records and are not part of this repository.
 
 Owner instruction: put as much as possible into the pre-publication grind, and
 the rest into the private overlay.

@@ -33,6 +33,12 @@ that is a plain function of the document and cannot be argued with:
   - a signed invariant whose `x_signed_hash` does not match its signed fields
     is refused (§3.7: it MUST NOT be presented as signed).
 
+It also enforces one citation rule the schema cannot express (OPF-SPEC §4,
+`list_citation_span_errors`): a list citation -- a `clause_path` naming
+several clauses separated by `, `, as an `our_standard` or a signed/opening
+text joined from several clauses cites them -- MUST NOT carry a `char_span`,
+because no single span covers a joined text.
+
 What it does NOT do is re-derive the capped variant lists, the labels or the
 part maps; a forged text inside a variant is still caught only by the hash and
 the engine-side validator. The error messages carry JSON pointers only, never
@@ -294,4 +300,35 @@ def derivation_errors(doc: dict[str, Any]) -> list[str]:
                     errors.append(
                         f"/dossiers (entry {ordinal})/floor_rules/{position}: names no Floor invariant"
                     )
+    return errors
+
+
+def list_citation_span_errors(doc: dict[str, Any]) -> list[str]:
+    """OPF-SPEC §4: "a validator MUST reject a list citation that carries a
+    `char_span`". A list citation is one whose `clause_path` names several
+    clauses separated by commas (e.g. `2, 5, 7`); a text joined from several
+    clauses has no single span. The engine's validator applies the same rule
+    (`_check_text_within_span`); this walks every citation in the document
+    (evidence, digest, dossiers and vendor keys alike) since the rule is about
+    the citation's shape, not where it sits.
+
+    Pointer-only messages: the `clause_path` itself is uploader text and is
+    never echoed. Empty list: no such citation."""
+    errors: list[str] = []
+
+    def walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            clause_path = node.get("clause_path")
+            if isinstance(clause_path, str) and "," in clause_path and "char_span" in node:
+                errors.append(
+                    f"{path}/char_span: a citation listing several clauses carries a char_span "
+                    "(a joined text has no single span; OPF-SPEC §4)"
+                )
+            for key, value in node.items():
+                walk(value, f"{path}/{key}")
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                walk(value, f"{path}/{index}")
+
+    walk(doc, "")
     return errors
