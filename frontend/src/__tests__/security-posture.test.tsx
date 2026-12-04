@@ -49,7 +49,22 @@ import { DEFAULT_PLAYBOOKS, findReviewResult, pressSubmit } from './support/cons
 // tracked by name for the whole file, ignoring scope, so a shadowing name can
 // only cause an extra report, never a missed one. A computed key IS resolved
 // when it is a const string or a for-of variable over an array literal of
-// strings (setupTests.ts's `window[area]` loop is that case).
+// strings that is never reassigned (setupTests.ts's `window[area]` loop is that
+// case); a reassigned, parameter-shadowed or otherwise unresolvable key fails
+// closed.
+//
+// Also tracked: aliases of the global object (`const w = window as any`,
+// `const { window: w } = window`, `document.defaultView`, `window.opener`/
+// `.parent`/`.top`), and any storage or global-object alias that is exported
+// (`export const x = localStorage`, `export { s }`, `export default s`),
+// because an importing file would then write through it unseen.
+//
+// A file that does not parse is an error, never a pass.
+//
+// KNOWN LIMITS (out of scope here; eslint.config.js's posture block covers
+// some): `eval` / `new Function` / `import()` of computed code, `cookieStore`,
+// the Cache API (`caches`), and storage reached through a function's return
+// value or a class field rather than a tracked name.
 // ---------------------------------------------------------------------------
 const STORAGE_NAMES = new Set(['localStorage', 'sessionStorage']);
 const STORAGE_READ_MEMBERS = new Set(['getItem', 'removeItem', 'clear', 'key', 'length']);
@@ -62,6 +77,9 @@ const GLOBAL_OBJECT_NAMES = new Set([
   'frames',
   'global',
 ]);
+// Members that lead from one global object to another (`window.opener`,
+// `document.defaultView`).
+const GLOBAL_HOP_MEMBERS = new Set([...GLOBAL_OBJECT_NAMES, 'opener', 'defaultView']);
 
 interface StorageFinding {
   line: number;
@@ -72,7 +90,8 @@ function scriptKindFor(fileName: string): ts.ScriptKind {
   if (fileName.endsWith('.tsx')) return ts.ScriptKind.TSX;
   if (fileName.endsWith('.ts')) return ts.ScriptKind.TS;
   if (fileName.endsWith('.jsx')) return ts.ScriptKind.JSX;
-  return ts.ScriptKind.JS;
+  if (/\.(js|mjs|cjs)$/.test(fileName)) return ts.ScriptKind.JS;
+  throw new Error(`storage scan: unknown source extension for ${fileName}`);
 }
 
 /** Inline <script> bodies and on*="" handler attributes of an HTML document. */
@@ -98,6 +117,16 @@ function findStorageAccesses(source: string, fileName: string): StorageFinding[]
     true,
     scriptKindFor(fileName),
   );
+  // Fail closed: a recovered, partial tree can hide a write behind the error.
+  // `parseDiagnostics` is not in the public typings but is what the compiler
+  // itself reports syntax errors through.
+  const parseErrors = (sf as unknown as { parseDiagnostics: ts.Diagnostic[] }).parseDiagnostics;
+  if (parseErrors.length > 0) {
+    const first = parseErrors[0];
+    throw new Error(
+      `storage scan: ${fileName} does not parse (${first ? ts.flattenDiagnosticMessageText(first.messageText, ' ') : 'unknown'}); refusing to scan a partial tree`,
+    );
+  }
   const findings: StorageFinding[] = [];
   const report = (node: ts.Node, reason: string): void => {
     findings.push({ line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1, reason });
@@ -123,9 +152,36 @@ function findStorageAccesses(source: string, fileName: string): StorageFinding[]
 
   // -- literal resolution of a computed key ---------------------------------
   const declsByName = new Map<string, ts.VariableDeclaration[]>();
+  // Names that are written after declaration, or shadowed by a parameter:
+  // their value cannot be trusted as a literal.
+  const unstableNames = new Set<string>();
   const collectDecls = (n: ts.Node): void => {
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
       declsByName.set(n.name.text, [...(declsByName.get(n.name.text) ?? []), n]);
+    }
+    if (ts.isParameter(n) && ts.isIdentifier(n.name)) unstableNames.add(n.name.text);
+    if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      n.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+    ) {
+      const l = strip(n.left);
+      if (ts.isIdentifier(l)) unstableNames.add(l.text);
+      // destructuring assignment `[k] = ...` / `({ k } = ...)`: any name inside
+      if (ts.isArrayLiteralExpression(l) || ts.isObjectLiteralExpression(l)) {
+        const walk = (m: ts.Node): void => {
+          if (ts.isIdentifier(m)) unstableNames.add(m.text);
+          ts.forEachChild(m, walk);
+        };
+        walk(l);
+      }
+    }
+    if (
+      (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+      (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)
+    ) {
+      const o = strip(n.operand);
+      if (ts.isIdentifier(o)) unstableNames.add(o.text);
     }
     ts.forEachChild(n, collectDecls);
   };
@@ -140,7 +196,7 @@ function findStorageAccesses(source: string, fileName: string): StorageFinding[]
       const b = resolveStrings(x.whenFalse, seen);
       return a && b ? [...a, ...b] : null;
     }
-    if (!ts.isIdentifier(x) || seen.has(x.text)) return null;
+    if (!ts.isIdentifier(x) || seen.has(x.text) || unstableNames.has(x.text)) return null;
     seen.add(x.text);
     const holders = declsByName.get(x.text);
     if (!holders || holders.length === 0) return null;
@@ -173,12 +229,18 @@ function findStorageAccesses(source: string, fileName: string): StorageFinding[]
 
   // -- storage-valued expressions -------------------------------------------
   const aliases = new Set<string>(); // names bound to a storage object
+  const globalAliases = new Set<string>(); // names bound to window/globalThis/self
   const isGlobalObject = (e: ts.Expression): boolean => {
     const x = strip(e);
-    if (ts.isIdentifier(x)) return GLOBAL_OBJECT_NAMES.has(x.text);
+    if (ts.isIdentifier(x)) return GLOBAL_OBJECT_NAMES.has(x.text) || globalAliases.has(x.text);
     if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) {
       const k = memberKey(x);
-      return !!k && k.every((s) => GLOBAL_OBJECT_NAMES.has(s)) && isGlobalObject(x.expression);
+      if (!k || !k.every((s) => GLOBAL_HOP_MEMBERS.has(s))) return false;
+      const base = strip(x.expression);
+      // `document.defaultView` is the window
+      if (ts.isIdentifier(base) && base.text === 'document')
+        return k.every((s) => s === 'defaultView');
+      return isGlobalObject(base);
     }
     return false;
   };
@@ -211,13 +273,40 @@ function findStorageAccesses(source: string, fileName: string): StorageFinding[]
   // Alias fixpoint: `const s = localStorage`, `s2 = s`, `(store = window.localStorage) =>`.
   let changed = true;
   const addAlias = (name: ts.Node, init: ts.Expression | undefined): void => {
-    if (init && ts.isIdentifier(name) && !aliases.has(name.text) && isStorageValue(init)) {
+    if (!init || !ts.isIdentifier(name)) return;
+    if (!aliases.has(name.text) && isStorageValue(init)) {
       aliases.add(name.text);
       changed = true;
     }
+    if (!globalAliases.has(name.text) && isGlobalObject(init)) {
+      globalAliases.add(name.text);
+      changed = true;
+    }
+  };
+  // `const { localStorage: ls, window: w } = window`
+  const addDestructuredAliases = (pattern: ts.ObjectBindingPattern, init: ts.Expression): void => {
+    if (!isGlobalObject(init)) return;
+    for (const el of pattern.elements) {
+      if (!ts.isIdentifier(el.name) || el.dotDotDotToken) continue;
+      const key = el.propertyName ?? el.name;
+      const k = ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : null;
+      if (k !== null && STORAGE_NAMES.has(k) && !aliases.has(el.name.text)) {
+        aliases.add(el.name.text);
+        changed = true;
+      }
+      if (k !== null && GLOBAL_HOP_MEMBERS.has(k) && !globalAliases.has(el.name.text)) {
+        globalAliases.add(el.name.text);
+        changed = true;
+      }
+    }
   };
   const aliasPass = (n: ts.Node): void => {
-    if (ts.isVariableDeclaration(n) || ts.isParameter(n)) addAlias(n.name, n.initializer);
+    if (ts.isVariableDeclaration(n) || ts.isParameter(n)) {
+      addAlias(n.name, n.initializer);
+      if (n.initializer && ts.isObjectBindingPattern(n.name)) {
+        addDestructuredAliases(n.name, n.initializer);
+      }
+    }
     if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
       addAlias(n.left, n.right);
     }
@@ -397,6 +486,43 @@ function findStorageAccesses(source: string, fileName: string): StorageFinding[]
     if (ts.isIdentifier(n) && isReferencePosition(n)) {
       if (n.text === 'indexedDB') report(n, 'indexedDB use');
       else if (STORAGE_NAMES.has(n.text) || aliases.has(n.text)) checkStorageUse(n);
+    }
+    // `const { indexedDB: db, [k]: x, ...rest } = window`
+    if (
+      ts.isVariableDeclaration(n) &&
+      ts.isObjectBindingPattern(n.name) &&
+      n.initializer &&
+      isGlobalObject(n.initializer)
+    ) {
+      for (const el of n.name.elements) {
+        const key = el.propertyName ?? el.name;
+        if (ts.isIdentifier(key) || ts.isStringLiteral(key)) {
+          if (key.text === 'indexedDB') report(el, 'indexedDB use (destructured)');
+        } else {
+          report(el, 'computed destructuring of the global object (fail closed)');
+        }
+        if (el.dotDotDotToken) report(el, 'rest destructuring of the global object (fail closed)');
+      }
+    }
+    // Exports: an importer could write through the alias unseen.
+    if (
+      ts.isVariableDeclaration(n) &&
+      ts.isIdentifier(n.name) &&
+      (aliases.has(n.name.text) || globalAliases.has(n.name.text)) &&
+      ts.isVariableDeclarationList(n.parent) &&
+      ts.isVariableStatement(n.parent.parent) &&
+      n.parent.parent.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+    ) {
+      report(n, `exported alias ${n.name.text} of a storage/global object (fail closed)`);
+    }
+    if (
+      ts.isExportSpecifier(n) &&
+      !n.parent.parent.moduleSpecifier &&
+      (aliases.has((n.propertyName ?? n.name).text) ||
+        globalAliases.has((n.propertyName ?? n.name).text) ||
+        STORAGE_NAMES.has((n.propertyName ?? n.name).text))
+    ) {
+      report(n, `export of storage/global alias ${(n.propertyName ?? n.name).text} (fail closed)`);
     }
     ts.forEachChild(n, visit);
   };
@@ -612,12 +738,24 @@ describe('source posture (regression guard)', () => {
   // one and was invisible here — and the HTML entry documents at the root of
   // frontend/ (`index.html`, `gallery.html`), whose inline `<script>` would
   // run before any module. Those report as `../index.html` etc. Nothing was
-  // removed from the walk and SETITEM_RE is unchanged; the AST-level layer
-  // for the forms a text grep cannot see is eslint.config.js's posture block
-  // (see eslint-posture-w4.test.ts).
+  // removed from the walk and SETITEM_RE is unchanged. The forms a text grep
+  // cannot see are covered twice: by the TypeScript-AST scan in this file
+  // (findStorageAccesses, issue #116, run over this same walk) and by
+  // eslint.config.js's posture block (see eslint-posture-w4.test.ts).
   const SOURCE_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'];
   const frontendDir = path.resolve(componentsDir, '..');
   const HTML_ENTRY_FILES = ['index.html', 'gallery.html'];
+  // The complete allowlist of files that may contain a storage write; the
+  // call-site reasons are recorded in the setItem guard test below. Extending
+  // it takes an owner decision recorded on the issue (CLAUDE.md).
+  const ALLOWED_SETITEM_FILES = [
+    'toaster/notify.ts',
+    'toaster/sounds.ts',
+    'lastPlaybook.ts',
+    'lastBrowning.ts',
+    'lastNotesMode.ts',
+    'inflightReview.ts',
+  ];
 
   function collectSourceFiles(dir: string): string[] {
     const files: string[] = [];
@@ -681,15 +819,8 @@ describe('source posture (regression guard)', () => {
     // skipping these files — keeps this guard's teeth: any OTHER file that
     // starts writing to storage, in ANY subdirectory, still fails this test;
     // and if any of them grows a SECOND call site, the exact-one-match
-    // assertion below fails too.
-    const ALLOWED_SETITEM_FILES = [
-      'toaster/notify.ts',
-      'toaster/sounds.ts',
-      'lastPlaybook.ts',
-      'lastBrowning.ts',
-      'lastNotesMode.ts',
-      'inflightReview.ts',
-    ];
+    // assertion below fails too. (The constant itself is declared once, at the
+    // top of this describe, so the AST scan below shares it.)
     const filesChecked = new Set<string>();
 
     for (const { file, content } of readComponentSources()) {
@@ -713,16 +844,9 @@ describe('source posture (regression guard)', () => {
   // set and the SAME allowlist. SETITEM_RE still runs over raw content in the
   // test before this one; nothing here replaces it.
   it('the AST scan finds no storage/cookie/indexedDB write outside the allowed setItem call sites', () => {
-    // ALLOWED_SETITEM_FILES is deliberately re-stated, not extended: it must
-    // match the list above exactly.
-    const allowed = [
-      'toaster/notify.ts',
-      'toaster/sounds.ts',
-      'lastPlaybook.ts',
-      'lastBrowning.ts',
-      'lastNotesMode.ts',
-      'inflightReview.ts',
-    ];
+    // The one shared ALLOWED_SETITEM_FILES: there is no second copy that could
+    // grow outside the owner-decision path.
+    const allowed = ALLOWED_SETITEM_FILES;
     const seen = new Set<string>();
     for (const { file, content } of readComponentSources()) {
       const findings = findStorageAccesses(content, file);
@@ -852,6 +976,97 @@ describe('AST storage scan — controls (issue #116)', () => {
       rawMisses: true,
       file: 'index.html',
     },
+    // Review of #232, finding 1: exported aliases.
+    'exported const alias of window.localStorage': {
+      src: 'export const prefStore = window.localStorage;',
+      rawMisses: true,
+    },
+    'exported alias via export specifier with rename': {
+      src: 'const s = localStorage; export { s as store };',
+      rawMisses: true,
+    },
+    'exported alias via plain export specifier': {
+      src: 'const s = sessionStorage; export { s };',
+      rawMisses: true,
+    },
+    'export default of an alias': {
+      src: 'const s = localStorage; export default s;',
+      rawMisses: true,
+    },
+    'export default of window.localStorage': {
+      src: 'export default window.localStorage;',
+      rawMisses: true,
+    },
+    'export = of an alias': { src: 'const s = localStorage; export = s;', rawMisses: true },
+    'exported let alias assigned later': {
+      src: 'export let s: Storage; s = globalThis.sessionStorage;',
+      rawMisses: true,
+    },
+    'exported alias of the global object': {
+      src: 'export const w = window;',
+      rawMisses: true,
+    },
+    // Finding 2: aliases of the global object.
+    'global alias through a cast, property assignment': {
+      src: 'const w = window as any; w.localStorage.token = tok;',
+      rawMisses: true,
+    },
+    'global alias through a double cast, setItem': {
+      src: 'const w = window as unknown as { localStorage: Storage }; w.sessionStorage\n  .setItem("k", "v");',
+      rawMisses: true,
+    },
+    'self alias then indexedDB': { src: 'const g = self; g.indexedDB.open();', rawMisses: true },
+    'globalThis alias then localStorage alias then setItem': {
+      src: 'const g = globalThis; const s = g.localStorage; s.setItem("k", "v");',
+      rawMisses: true,
+    },
+    'destructured localStorage from window, renamed': {
+      src: 'const { localStorage: ls } = window; ls.setItem("k", "v");',
+      rawMisses: true,
+    },
+    'destructured localStorage from window, same name': {
+      src: 'const { sessionStorage } = globalThis; sessionStorage.token = tok;',
+      rawMisses: true,
+    },
+    'destructured global alias then storage': {
+      src: 'const { window: w } = globalThis; w.localStorage.x = 1;',
+      rawMisses: true,
+    },
+    'destructured indexedDB from window': {
+      src: 'const { indexedDB: idb } = window; idb.open("d");',
+      rawMisses: true,
+    },
+    'computed destructuring of the global object (fail closed)': {
+      src: 'declare const k: string; const { [k]: v } = window;',
+      rawMisses: true,
+    },
+    // Finding 7: more global paths.
+    'document.defaultView.localStorage': {
+      src: 'document.defaultView.localStorage.token = tok;',
+      rawMisses: true,
+    },
+    'window.opener.localStorage': {
+      src: 'window.opener.localStorage.token = tok;',
+      rawMisses: true,
+    },
+    'window.parent.sessionStorage': {
+      src: 'window.parent.sessionStorage["setItem"]("k", "v");',
+      rawMisses: true,
+    },
+    'window.top.indexedDB': { src: 'window.top.indexedDB.open("d");', rawMisses: true },
+    // Finding 5: a reassigned key is not a literal.
+    'computed key reassigned after declaration': {
+      src: "let m = 'getItem'; m = 'setItem'; localStorage[m]('k', 'v');",
+      rawMisses: true,
+    },
+    'computed key incremented/reassigned in a loop': {
+      src: "var m = 'clear'; for (m of ['setItem']) {} m += 'x'; localStorage[m]('k', 'v');",
+      rawMisses: true,
+    },
+    'computed key shadowed by a parameter': {
+      src: "const m = 'getItem'; function f(m: string) { localStorage[m]('k', 'v'); }",
+      rawMisses: true,
+    },
     'JSX file': {
       src: 'export const A = () => { const s = localStorage; s.setItem("k","v"); return <i />; };',
       rawMisses: true,
@@ -899,6 +1114,14 @@ describe('AST storage scan — controls (issue #116)', () => {
       'const cfg = { indexedDB: false }; export const x = cfg.indexedDB;',
     'the setupTests.ts quoted-name loop (resolved, clear() only)':
       "for (const area of ['localStorage', 'sessionStorage'] as const) { try { window[area]?.clear(); } catch { /* none */ } }",
+    // The shape toaster/sounds.ts uses: a cast global alias used for other APIs.
+    'cast global alias used only for non-storage members':
+      'const w = window as unknown as { AudioContext?: unknown }; export const c = w.AudioContext ?? null;',
+    'global alias reads of allowed members':
+      'const w = window as any; w.localStorage.getItem("k"); w.document.cookie;',
+    'exported function that merely uses storage reads internally':
+      'export function read(): string | null { return localStorage.getItem("k"); }',
+    'key variable that is a never-reassigned const': "const m = 'getItem'; localStorage[m]('k');",
   };
   for (const [name, src] of Object.entries(negatives)) {
     it(`does not trip on: ${name}`, () => {
@@ -910,6 +1133,31 @@ describe('AST storage scan — controls (issue #116)', () => {
       ).toEqual([]);
     });
   }
+
+  // Review of #232, finding 3: a file that does not parse must fail the scan,
+  // not pass it with a partial tree.
+  describe('fails closed on a parse error', () => {
+    const broken: Record<string, [string, string]> = {
+      'unclosed template literal (.ts)': ['export const a = `localStorage.setItem(', 'x.ts'],
+      'unclosed block comment (.ts)': ['/* never closed\nlocalStorage.setItem("k","v");', 'x.ts'],
+      'unclosed template literal (.tsx)': ['export const a = `oops', 'x.tsx'],
+      'unclosed comment (.js)': ['/* oops', 'x.js'],
+      'unclosed template literal in an inline <script>': [
+        '<script>const a = `oops</script>',
+        'index.html',
+      ],
+      'unclosed comment in an inline <script>': ['<script>/* oops</script>', 'index.html'],
+      'syntax error': ['const = ;', 'x.ts'],
+    };
+    for (const [name, [src, file]] of Object.entries(broken)) {
+      it(`throws on: ${name}`, () => {
+        expect(() => findStorageAccesses(src, file)).toThrow(/does not parse/);
+      });
+    }
+    it('throws on an unknown source extension', () => {
+      expect(() => findStorageAccesses('export {};', 'x.vue')).toThrow(/unknown source extension/);
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
