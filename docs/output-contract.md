@@ -644,6 +644,17 @@ decision kept, no output object. Each issue reaches the attorney through the fin
 carries — and the console's status reads "Flags only, no tracked changes". There is no download, so
 the deliverable is the issue list; the unchanged input stays available as the original.
 
+When edits were proposed and refused, the attorney is told so: `GET /api/reviews/{id}` carries
+`changes_not_applied_summary` — `{"refused_count", "reasons"}`, the number of
+`changes_not_applied` entries whose edit was attempted and refused (those with `patch_reasons`;
+on a `DONE` review the others are deliberate flags) and their distinct reason tokens, read off the
+analysis artifact; never a section, clause, proposed text or rationale, and `null` with no artifact
+or report. The console prints one fixed sentence from the count on any `DONE` review, so a partial
+delivery (a redline plus some refused edits) carries it too ("N proposed changes could not be
+applied to the document…"), never a reason or any text. The operator warning logged when every
+attempted edit was refused (by the compiler, a rolled-back change set, or the pen rules) carries
+the `review_id` and the reason tokens only.
+
 This narrows #584 deliberately. A redline that **was** produced and is not in object storage is still
 `ERROR` / `redline_not_persisted`, and so is a `REQUEST_CHANGE` with no issue at all. A compiled
 document a gate withholds is still `ERROR` too: a failed round trip or an unnormalizable document

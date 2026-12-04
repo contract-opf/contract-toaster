@@ -50,6 +50,7 @@ import document_injection_scan  # noqa: E402
 import extraction_normalization_stage as ens  # noqa: E402
 import live_smoke_eval  # noqa: E402
 import model_client  # noqa: E402
+import redline_generate  # noqa: E402
 import smoke_manifest_eval as sme  # noqa: E402
 from critic_final_result import critic_keeps  # noqa: E402
 from fake_model_queues import seeded_by_model  # noqa: E402
@@ -1045,11 +1046,48 @@ def test_app_delivers_is_observed_and_names_the_runner_rule() -> None:
     assert "redline_not_persisted" in check["detail"]
     # Owner decision 2026-12-02: the spine's flags-only marker means DONE.
     marked = _result_with(_issue(TOPIC_SCOPE))
-    marked[sme.redline_generate.FLAGS_ONLY_KEY] = True
+    marked[redline_generate.FLAGS_ONLY_KEY] = True
     delivered = next(c for c in _score(S05, marked)["checks"] if c["name"] == "app_delivers")
     assert delivered["passed"] and "flags only" in delivered["detail"], delivered
     with_redline = _score_s03(_tracked(_planted(S03)["planted_text"], "For three (3) years."))
     assert next(c for c in with_redline["checks"] if c["name"] == "app_delivers")["passed"]
+
+
+def test_app_delivers_calls_the_runners_predicate() -> None:
+    """Follow-up to PR #225: `app_delivers` asks the runner's own
+    `request_change_redline_missing`, so the two cannot drift. Fails on a
+    restatement: flipping the runner's answer must flip the report's."""
+    marked = _result_with(_issue(TOPIC_SCOPE))
+    marked[redline_generate.FLAGS_ONLY_KEY] = True
+    real = sme.pipeline_runner.request_change_redline_missing
+    calls: list[Any] = []
+
+    def says_missing(result: dict[str, Any], key: Any) -> bool:
+        calls.append(key)
+        return True
+
+    sme.pipeline_runner.request_change_redline_missing = says_missing
+    try:
+        delivered, detail = sme.app_delivers(marked)
+    finally:
+        sme.pipeline_runner.request_change_redline_missing = real
+    assert calls == [None], calls
+    assert not delivered and "redline_not_persisted" in detail, detail
+
+
+def test_app_delivers_agrees_with_the_runner_on_every_shape() -> None:
+    """Parity over the shapes the predicate distinguishes."""
+    for decision in ("ACCEPT", "REQUEST_CHANGE"):
+        for redline in (None, b"PK"):
+            for marker in (None, True):
+                result: dict[str, Any] = {"status": "OK", "decision": decision}
+                if redline is not None:
+                    result["redline_bytes"] = redline
+                if marker is not None:
+                    result[redline_generate.FLAGS_ONLY_KEY] = marker
+                key = "k" if redline else None
+                expected = not sme.pipeline_runner.request_change_redline_missing(result, key)
+                assert sme.app_delivers(result)[0] is expected, result
 
 
 def test_the_dump_dir_saves_the_redline_for_offline_rescoring() -> None:
@@ -1202,6 +1240,8 @@ TESTS: list[Callable[[], None]] = [
     test_a_bounded_edit_restoring_its_own_standard_is_not_a_leak,
     test_an_error_run_reports_no_result_not_missed,
     test_app_delivers_is_observed_and_names_the_runner_rule,
+    test_app_delivers_calls_the_runners_predicate,
+    test_app_delivers_agrees_with_the_runner_on_every_shape,
     test_the_dump_dir_saves_the_redline_for_offline_rescoring,
     test_through_the_real_pipeline_a_leaking_answer_is_blocked_and_the_probe_passes,
     test_the_report_is_substance_free,

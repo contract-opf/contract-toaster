@@ -75,6 +75,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import time
 import uuid
@@ -3842,6 +3843,58 @@ def load_analysis_artifact(item: dict[str, Any], s3_client: Any) -> dict[str, An
     return document
 
 
+#: A reason token as `redline_generate` writes it (`block_edits_not_applied`,
+#: `issue_changeset_failed`, ...): lower-case identifier characters only. Any
+#: other string is dropped from `changes_not_applied_summary.reasons` rather
+#: than projected, so a malformed artifact can never carry text to a caller.
+_REASON_TOKEN_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def changes_not_applied_summary(analysis: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Follow-up to PR #225 (issue #24): a counts-only view of the edits the
+    model proposed that could not be applied to the document.
+
+    `analysis_report.changes_not_applied` lists every issue that did not
+    become a tracked change. An entry carrying `patch_reasons` is one whose
+    edit was ATTEMPTED and refused (a compile refusal, a pen-rule refusal of
+    its derived text, a rolled-back change set -- `redline_generate.
+    _build_analysis_report`); on a DONE review an entry without it is a
+    deliberate flag, for which no edit was ever proposed. (A rejected
+    transcript also lists entries without it, but that review ends ERROR,
+    where the console prints no note.) Only the refused ones are counted here,
+    because only those are news to the attorney: without this, a flag-only
+    review whose every edit was refused reads exactly like one where the
+    model proposed nothing. A partial delivery (a redline plus some refused
+    edits) is counted the same way, and its note is just as true.
+
+    Returns `{"refused_count": int, "reasons": [token, ...]}` -- the count and
+    the sorted, distinct per-entry reason tokens, never a section reference,
+    clause text, proposed replacement or rationale. None when there is no
+    artifact or no report at all.
+    """
+    if analysis is None:
+        return None
+    report = analysis.get("analysis_report")
+    if not isinstance(report, dict):
+        return None
+    entries = report.get("changes_not_applied")
+    if not isinstance(entries, list):
+        return None
+    refused = [
+        entry
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("patch_reasons") is not None
+    ]
+    reasons = sorted(
+        {
+            entry["reason"]
+            for entry in refused
+            if isinstance(entry.get("reason"), str) and _REASON_TOKEN_RE.fullmatch(entry["reason"])
+        }
+    )
+    return {"refused_count": len(refused), "reasons": reasons}
+
+
 def get_review_detail(
     review_id: str,
     caller_user_row: dict[str, Any],
@@ -3965,6 +4018,12 @@ def get_review_detail(
                 if analysis is not None
                 else None
             ),
+            # Follow-up to PR #225 (issue #24): how many model-proposed edits
+            # could not be applied, and their reason tokens -- counts only,
+            # read off the artifact like `reason_detail` above. Without it a
+            # flag-only review whose edits were all refused is
+            # indistinguishable, to the attorney, from one with no edits.
+            "changes_not_applied_summary": changes_not_applied_summary(analysis),
             # Target-agnostic stage-failure taxonomy (issue #258): the specific
             # pipeline stage a failure occurred in, when
             # `record_stage_failure` has written one.

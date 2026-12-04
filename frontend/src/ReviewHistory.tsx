@@ -610,11 +610,15 @@ export default function ReviewHistory(): React.ReactElement {
     void loadHistory(nextToken);
   }, [nextToken, loadingMore, loadHistory]);
 
-  const [outcomeFilter, setOutcomeFilter] = useState<'all' | 'redline' | 'clean' | 'failed'>('all');
+  const [outcomeFilter, setOutcomeFilter] = useState<'all' | 'changes' | 'clean' | 'failed'>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
   const filteredRows = (load.status === 'ready' ? load.data : []).filter((row) => {
-    if (outcomeFilter === 'redline' && row.decision !== 'REQUEST_CHANGE') return false;
+    // Owner decision 2026-12-02 (issue #24): a REQUEST_CHANGE can finish
+    // flags-only, with no redline, so this view is "changes requested" -- the
+    // decision, labelled as the row's own outcome chip labels it -- and not
+    // "redlines", which a flags-only row in it would contradict.
+    if (outcomeFilter === 'changes' && row.decision !== 'REQUEST_CHANGE') return false;
     if (outcomeFilter === 'clean' && row.decision !== 'ACCEPT') return false;
     // Issue #133: a legacy manual-review row is the failure it was.
     const rowStatus = canonicalStatus(row.status);
@@ -913,10 +917,10 @@ export default function ReviewHistory(): React.ReactElement {
               >
                 Filter:
               </span>
-              {(['all', 'redline', 'clean', 'failed'] as const).map((filterKey) => {
+              {(['all', 'changes', 'clean', 'failed'] as const).map((filterKey) => {
                 const labels: Record<string, string> = {
                   all: 'All',
-                  redline: 'Redlines (Changes)',
+                  changes: 'Changes requested',
                   clean: 'Clean (Accepted)',
                   failed: 'Failed / Stopped',
                 };

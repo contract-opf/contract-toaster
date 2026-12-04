@@ -41,6 +41,7 @@ import pipeline_runner  # noqa: E402
 import redline_block_apply  # noqa: E402
 import redline_generate  # noqa: E402
 import review_spine  # noqa: E402
+import reviews  # noqa: E402
 import test_smoke_manifest_eval_offline as off  # noqa: E402
 from critic_final_result import critic_keeps  # noqa: E402
 from fake_model_queues import seeded_by_model  # noqa: E402
@@ -96,10 +97,21 @@ class FlagOnlyReviewIsComplete(unittest.TestCase):
         # Operator signal (review of #225): reason tokens only, never substance.
         self.assertEqual(len(logs.output), 1, logs.output)
         self.assertIn(redline_block_apply.REASON_SPANS_PHYSICAL_PARAGRAPH, logs.output[0])
+        # Follow-up to #225: the operator can find the review the line is about.
+        self.assertIn(f"review_id=flags-only-24-{off.S02}", logs.output[0])
         self.assertEqual(report["report_type"], "analysis_report")
         self.assertEqual(
             [row["reason"] for row in report["changes_not_applied"]],
             [redline_block_apply.REASON_SPANS_PHYSICAL_PARAGRAPH],
+        )
+        # Follow-up to #225: the detail route tells the attorney one proposed
+        # change was refused -- a count and a reason token, nothing else.
+        self.assertEqual(
+            reviews.changes_not_applied_summary({"analysis_report": report}),
+            {
+                "refused_count": 1,
+                "reasons": [redline_block_apply.REASON_SPANS_PHYSICAL_PARAGRAPH],
+            },
         )
 
     def test_a_flag_only_topic_with_no_edit_completes(self):
@@ -109,6 +121,11 @@ class FlagOnlyReviewIsComplete(unittest.TestCase):
         report = self.assert_complete_flag_only(_review(off.S02, primary))
         self.assertEqual(report["report_type"], "flag_only_report")
         self.assertEqual(len(report["changes_not_applied"]), 1)
+        # A deliberate flag proposed no edit, so none was refused.
+        self.assertEqual(
+            reviews.changes_not_applied_summary({"analysis_report": report}),
+            {"refused_count": 0, "reasons": []},
+        )
 
     def test_an_edit_that_lands_still_delivers_a_redline(self):
         """Control: an appliable edit is delivered as a document, not flagged."""
@@ -117,6 +134,42 @@ class FlagOnlyReviewIsComplete(unittest.TestCase):
         self.assertEqual(result["status"], "OK", result.get("reason"))
         self.assertTrue(result["redline_bytes"])
         self.assertNotIn(redline_generate.FLAGS_ONLY_KEY, result)
+
+
+class RefusedEditSummary(unittest.TestCase):
+    """`reviews.changes_not_applied_summary` projects counts and reason
+    tokens only -- never the row's section, clause or proposed text."""
+
+    def test_it_carries_no_substance(self):
+        secret = "Supplier shall indemnify Customer without limit"
+        summary = reviews.changes_not_applied_summary(
+            {
+                "analysis_report": {
+                    "changes_not_applied": [
+                        {
+                            "section_ref": "8",
+                            "section_title": secret,
+                            "counterparty_change_summary": secret,
+                            "proposed_replacement_text": secret,
+                            "external_rationale_for_footnote": secret,
+                            "reason": "issue_changeset_failed",
+                            "patch_reasons": [{"reason": "x", "detail": secret}],
+                        },
+                        # A reason that is not a token is dropped, not echoed.
+                        {"reason": secret, "patch_reasons": []},
+                        # A deliberate flag (no patch_reasons) is not counted.
+                        {"reason": "flag_only_mode_none", "section_title": secret},
+                    ]
+                }
+            }
+        )
+        self.assertEqual(summary, {"refused_count": 2, "reasons": ["issue_changeset_failed"]})
+        self.assertNotIn(secret, json.dumps(summary))
+
+    def test_absent_without_a_report(self):
+        self.assertIsNone(reviews.changes_not_applied_summary(None))
+        self.assertIsNone(reviews.changes_not_applied_summary({"analysis_report": None}))
+        self.assertIsNone(reviews.changes_not_applied_summary({"analysis_report": {}}))
 
 
 class GeneratorShapes(unittest.TestCase):

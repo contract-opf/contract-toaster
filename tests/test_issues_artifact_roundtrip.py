@@ -59,7 +59,7 @@ Exit codes: 0 = all tests pass, 1 = one or more tests failed.
 
 from __future__ import annotations
 
-import json  # noqa: F401
+import json
 import os
 import sys
 import unittest
@@ -193,7 +193,9 @@ class AnalysisArtifactTestBase(unittest.TestCase):
         item.update(extra)
         self.table.put_item(Item=item)
 
-    def _run_real_pipeline_writers(self, review_id: str) -> str:
+    def _run_real_pipeline_writers(
+        self, review_id: str, analysis_report: dict[str, Any] | None = None
+    ) -> str:
         """Drive the REAL artifact writer, then record its key on the row the
         way `run_real_pipeline` does -- artifact first, then the row that
         points at it (pipeline_runner's documented ordering)."""
@@ -204,6 +206,8 @@ class AnalysisArtifactTestBase(unittest.TestCase):
             "findings": FINDINGS,
             "critic_delta": CRITIC_DELTA,
         }
+        if analysis_report is not None:
+            result["analysis_report"] = analysis_report
         key = pipeline_runner._write_real_analysis(review_id, result, self.s3)
         # QA W8 item 5: `_write_real_terminal` lands only on a row its run
         # holds RUNNING (it no longer overwrites a DONE row), so the seeded
@@ -253,6 +257,36 @@ class TestArtifactReachesGetReviewDetail(AnalysisArtifactTestBase):
 
         self.assertIsNotNone(detail["critic_delta"])
         self.assertEqual(len(detail["critic_delta"]["contested_replacements"]), 1)
+
+    def test_refused_edits_reach_get_review_detail_as_counts_only(self):
+        """Follow-up to PR #225: a refused edit is counted for the attorney,
+        through the real writer and reader, with no clause text."""
+        self._seed_bare_row("rid-refused")
+        clause = FINDINGS[0]["proposed_replacement_text"]
+        self._run_real_pipeline_writers(
+            "rid-refused",
+            analysis_report={
+                "report_type": "analysis_report",
+                "reason": "block_edits_not_applied",
+                "changes_not_applied": [
+                    {
+                        "section_ref": "8",
+                        "proposed_replacement_text": clause,
+                        "reason": "spans_physical_paragraph",
+                        "patch_reasons": [{"reason": "spans_physical_paragraph"}],
+                    },
+                    {"section_ref": "12", "reason": "flag_only_mode_none"},
+                ],
+            },
+        )
+
+        detail = reviews_module.get_review_detail("rid-refused", OWNER, self.ddb, self.s3)
+
+        self.assertEqual(
+            detail["changes_not_applied_summary"],
+            {"refused_count": 1, "reasons": ["spans_physical_paragraph"]},
+        )
+        self.assertNotIn(clause, json.dumps(detail["changes_not_applied_summary"]))
 
     def test_no_writer_puts_issues_or_critic_delta_on_the_row(self):
         """The anti-regression guard. After a REAL write the row carries

@@ -854,6 +854,66 @@ def test_pen_rules_run_against_the_derived_text(failures: list) -> None:
         )
 
 
+def test_a_batch_refused_only_by_the_pen_rules_warns_the_operator(failures: list) -> None:
+    """Follow-up to PR #225: when the pen rules refuse every attempted edit,
+    the review is delivered flags-only, and the operator line still fires --
+    with the review id and the refusal token, never the refused text."""
+    import logging
+
+    docx_bytes = _make_docx(SECTIONS)
+    block_ids = _block_ids(docx_bytes)
+    response = {
+        "decision": "REQUEST_CHANGE",
+        "confidence_state": "OK",
+        "issues": [_issue("I1", "term-length", section="Section 1. Term and Fee")],
+        "block_patches": [
+            {
+                "block_id": block_ids[0],
+                "segments": [
+                    {"op": "keep", "text": "The Term shall be "},
+                    {"op": "delete", "text": "sixty (60) days", "issue_key": "I1"},
+                    {"op": "insert", "text": "perpetual", "issue_key": "I1"},
+                    {
+                        "op": "keep",
+                        "text": " from the Effective Date.\nThe Fee shall be "
+                        "one hundred dollars per month.",
+                    },
+                ],
+            }
+        ],
+    }
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Capture(level=logging.WARNING)
+    logger = logging.getLogger("redline_generate")
+    logger.addHandler(handler)
+    try:
+        result = _run_block_mode(_reconciled(response), docx_bytes)
+    finally:
+        logger.removeHandler(handler)
+
+    if not redline_generate.flags_only(result):
+        failures.append(
+            f"expected a flags-only delivery, got status={result.get('status')!r} "
+            f"reason={result.get('reason')!r}"
+        )
+        return
+    lines = [
+        r.getMessage() for r in records if "every attempted edit was refused" in r.getMessage()
+    ]
+    if len(lines) != 1:
+        failures.append(f"expected one operator warning, got {lines!r}")
+        return
+    if "review_id=review-block-e2e" not in lines[0]:
+        failures.append(f"the operator warning does not name the review: {lines[0]!r}")
+    if "perpetual" in lines[0]:
+        failures.append("the operator warning carries the refused text")
+
+
 # ---------------------------------------------------------------------------
 # 5: leakage coverage over the texts block mode writes
 # ---------------------------------------------------------------------------
@@ -1253,6 +1313,7 @@ TESTS = [
     test_partial_change_set_is_rolled_back_and_the_other_issue_delivered,
     test_a_wholly_failed_issue_keeps_its_own_reason,
     test_pen_rules_run_against_the_derived_text,
+    test_a_batch_refused_only_by_the_pen_rules_warns_the_operator,
     test_leaked_insert_segment_blocks_the_review,
     test_leaked_insert_block_new_text_blocks_the_review,
     test_replacement_scope_note_is_scanned,

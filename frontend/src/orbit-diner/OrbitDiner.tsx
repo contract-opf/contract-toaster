@@ -1739,8 +1739,13 @@ export function OrbitDiner({
                 {m.browningReadback}
               </span>
             )}
-            {terminal && (m.notesDisclosure || costNote(m.cost)) && (
+            {terminal && (m.refusedEditsNote || m.notesDisclosure || costNote(m.cost)) && (
               <div className="od-readback">
+                {m.refusedEditsNote && (
+                  <p data-testid="review-refused-edits-note">
+                    {m.refusedEditsNote}
+                  </p>
+                )}
                 {m.notesDisclosure && (
                   <p data-testid="review-notes-mode-internal-disclosure">
                     {m.notesDisclosure}
