@@ -103,6 +103,7 @@ EXPECTED_PINNED_WORKFLOWS = frozenset(
         "identity-auth-threat-model.yml",
         "input-normalization-gate.yml",
         "lint.yml",
+        "no-coauthor-trailers-gate.yml",
         "output-schema.yml",
         "pipeline-execution-history-gate.yml",
         "playbook-lint.yml",
