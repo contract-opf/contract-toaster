@@ -8,6 +8,16 @@ import react from '@vitejs/plugin-react';
 // production build config never picks up test-only settings. Runs fully
 // offline: jsdom environment, no network access, aws-amplify/auth mocked
 // per-test (see src/__tests__/security-posture.test.tsx).
+// Node >= 25 enables a built-in Web Storage global by default. It shadows
+// jsdom's `localStorage` / `sessionStorage` inside the test workers, so the
+// storage-write guard in security-posture.test.tsx would be inspecting Node's
+// object rather than jsdom's (and fail on a bare Node-side warning object).
+// Turn the built-in off in the workers so every Node version sees jsdom's
+// storage. The flag is rejected by Node 20 (CI's version), hence the gate;
+// the guard itself is untouched.
+const nodeMajor = Number(process.versions.node.split('.')[0]);
+const workerExecArgv = nodeMajor >= 25 ? ['--no-experimental-webstorage'] : [];
+
 export default defineConfig({
   plugins: [react()],
   resolve: {
@@ -26,6 +36,7 @@ export default defineConfig({
     environment: 'jsdom',
     setupFiles: ['./src/setupTests.ts'],
     css: false,
+    execArgv: workerExecArgv,
     restoreMocks: true,
 
     // ------------------------------------------------------------------
