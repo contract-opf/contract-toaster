@@ -82,11 +82,11 @@ def test_canonicalize_stable_under_release_block_changes():
         "eval_run_id": "eval-run-001",
         "legal_approval": {
             "approved": True,
-            "approver": "Marc Mandel",
+            "approver": "Example Approver",
             "approved_at": "2026-06-12T00:00:00Z",
         },
         "supersedes": "0.9.0",
-        "approved_by": "Marc Mandel",
+        "approved_by": "Example Approver",
         "approved_at": "2026-06-12T00:00:00Z",
     }
     canonical_with_release = canonicalize(with_release)
