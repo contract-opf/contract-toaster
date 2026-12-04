@@ -164,6 +164,17 @@ leaving the variable unset. `ALLOW_FLAKY=0 bash scripts/check.sh` does **not**
 wave a FLAKY file through, and `SKIP_INFRA=0 bash scripts/check.sh` does
 **not** skip the cdk-synth infra tests (issue #109).
 
+### Commit-message gate (`lint-no-coauthor-trailers.py`)
+
+Enforces CLAUDE.md's "no co-author trailers" rule (issue #146). It scans each
+commit message on `origin/main..HEAD`; `--stdin` checks one message and
+`--commit-msg-file PATH` checks a message file (for a commit-msg hook; text
+after the `git commit -v` scissors line is ignored). Exit 0 = clean, 1 = a
+`Co-Authored-By:` trailer was found, 2 = the commit range could not be read.
+With no `origin/main` it prints `SKIP` and exits 0 locally, but exits 2 when
+`CI` is set. Commits already on `main` are not rescanned. The
+`no-coauthor-trailers-gate` workflow runs it on pushes and pull requests.
+
 ## Speed
 
 Files run in parallel through `xargs -P`, defaulting to `nproc` (Linux) or
