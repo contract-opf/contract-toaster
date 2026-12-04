@@ -46,6 +46,11 @@ PATH, and pin:
      calls cosign; a typo in the value stops the run. Unchanged digests never
      call cosign. The identity regexp and issuer reach cosign, and the digest
      it verifies is the one this box pulled.
+ 14. A healthy rollout is recorded only when each running container's image
+     digest (its image ID, looked up in the local RepoDigests) is the digest
+     this run pulled and verified (#212). A same-revision republish, a digest
+     of another repository, an unresolvable image or a missing container rolls
+     back like an unhealthy rollout.
 
 Run: python3 tests/test_dts_autopull.py
 """
@@ -84,7 +89,11 @@ case "$1" in
       *Labels*) cat "$FAKE/$(key "$img").rev" 2>/dev/null; echo ;;
     esac ;;
   ps) cat "$FAKE/ps" 2>/dev/null; exit 0 ;;
-  inspect) cat "$FAKE/inspect.${*: -1}" 2>/dev/null; echo ;;
+  inspect)
+    case "$3" in
+      '{{.Image}}') cat "$FAKE/imageid.${*: -1}" 2>/dev/null; echo ;;
+      *) cat "$FAKE/inspect.${*: -1}" 2>/dev/null; echo ;;
+    esac ;;
   tag)
     printf '%s %s\n' "$2" "$3" >> "$FAKE/tag.log"
     [ -e "$FAKE/tag_fail" ] && exit 1; exit 0 ;;
@@ -167,11 +176,20 @@ class Box:
         (self.fake / "ps").write_text(
             "".join(f"{name}\t{image}\n" for name, image in rows), encoding="utf-8"
         )
-        for name, _ in rows:
+        for name, image in rows:
             self.container(name, revision, health, state)
+            # By default each container runs exactly what is published now.
+            published = self.fake / f"{self.key(image)}.digests"
+            self.run_image(name, published.read_text(encoding="utf-8") if published.exists() else "")
 
     def container(self, name: str, revision: str, health: str, state: str) -> None:
         (self.fake / f"inspect.{name}").write_text(f"{revision}|{health}|{state}", encoding="utf-8")
+
+    def run_image(self, name: str, repo_digests: str) -> None:
+        """The local image a container runs: its ID, and that image's RepoDigests."""
+        image_id = f"sha256:id-{name}"
+        (self.fake / f"imageid.{name}").write_text(image_id, encoding="utf-8")
+        (self.fake / f"{self.key(image_id)}.digests").write_text(repo_digests, encoding="utf-8")
 
     def add_ps(self, name: str, image: str) -> None:
         with (self.fake / "ps").open("a", encoding="utf-8") as fh:
@@ -363,6 +381,72 @@ class AutopullBehaviour(unittest.TestCase):
         (self.box.fake / "ps").write_text(f"backend-{UUID}\t{BACKEND}\n", encoding="utf-8")
         self.box.container(f"backend-{UUID}", "b" * 40, "healthy", "running")
         self.assert_rolled_back(self.box.run())
+
+    # The digest check (#212): healthy at the right revision is not enough,
+    # the containers must run the digest this run pulled and verified.
+
+    def test_running_digests_matching_the_verified_ones_are_recorded(self) -> None:
+        self.initialise()
+        self.publish_b()
+        self.box.serve("b" * 40)
+        # An image ID may carry several RepoDigests; any one of them may match.
+        backend = BACKEND.rsplit(":", 1)[0]
+        self.box.run_image(
+            f"backend-{UUID}", f"{backend}@sha256:older\n{backend}@sha256:b2\nother/img@sha256:x\n"
+        )
+        result = self.box.run()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("on the verified digest", result.stdout)
+        self.assertEqual(len(self.box.curl_calls()), 1, "no rollback restart")
+        self.assertIn("sha256:b2", self.box.state.read_text(encoding="utf-8"))
+        self.assertFalse(self.box.bad.exists())
+
+    def test_same_revision_but_another_digest_rolls_back(self) -> None:
+        self.initialise()
+        self.publish_b()
+        self.box.serve("b" * 40)
+        # Same commit, healthy, but republished: Coolify pulled a digest the
+        # script never verified.
+        backend = BACKEND.rsplit(":", 1)[0]
+        self.box.run_image(f"backend-{UUID}", f"{backend}@sha256:b2-republished\n")
+        result = self.box.run()
+        self.assert_rolled_back(result)
+        self.assertIn("not on the digest that was pulled and verified", result.stdout)
+        self.assertIn(f"backend-{UUID} is not running {backend}@sha256:b2", result.stdout)
+
+    def test_a_digest_of_another_repository_does_not_count(self) -> None:
+        self.initialise()
+        self.publish_b()
+        self.box.serve("b" * 40)
+        self.box.run_image(f"frontend-{UUID}", "elsewhere/frontend@sha256:f2\n")
+        self.assert_rolled_back(self.box.run())
+
+    def test_a_container_whose_image_cannot_be_resolved_rolls_back(self) -> None:
+        self.initialise()
+        self.publish_b()
+        self.box.serve("b" * 40)
+        (self.box.fake / f"imageid.frontend-{UUID}").unlink()
+        self.assert_rolled_back(self.box.run())
+
+    def test_a_missing_container_is_never_recorded_as_verified(self) -> None:
+        self.initialise()
+        self.publish_b()
+        self.box.serve("b" * 40)
+        (self.box.fake / "ps").write_text(f"frontend-{UUID}\t{FRONTEND}\n", encoding="utf-8")
+        result = self.box.run()
+        self.assert_rolled_back(result)
+        self.assertIn("sha256:b1", self.box.state.read_text(encoding="utf-8"))
+
+    def test_digest_mismatch_is_held_like_any_failed_rollout(self) -> None:
+        self.initialise()
+        self.publish_b()
+        self.box.serve("b" * 40)
+        self.box.run_image(f"backend-{UUID}", "something/else@sha256:zzz\n")
+        self.box.run()
+        result = self.box.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("holding at the previous revision", result.stdout)
+        self.assertEqual(len(self.box.curl_calls()), 2, "no new restart while held")
 
     def test_no_healthcheck_and_exited_one_shot_and_other_services_are_fine(self) -> None:
         self.initialise()

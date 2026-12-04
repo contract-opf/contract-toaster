@@ -374,8 +374,14 @@ skip rule gets past it on the free plan.
    `/api/v1/services/<uuid>/restart?latest=true` on `127.0.0.1:8000`.
 6. Waits (`AUTOPULL_VERIFY_SECONDS`, default 420) until the service's backend
    and frontend containers run the new revision and report `healthy` (the
-   compose healthchecks). Only then does it record the rollout.
-7. If they never get there, **rolls back**: it re-tags the watched refs to the
+   compose healthchecks). Then it compares the image digest each of those
+   containers actually runs with the digest it pulled and verified (the
+   container's image ID, looked up in the local image store's `RepoDigests`).
+   Only when every one matches does it record the rollout.
+7. If they never get there, or they are healthy but run a different digest
+   (a same-commit republish, or Coolify's own "Restart (pull latest)" picking up
+   an image this script never verified; the journal says `not on the digest that
+   was pulled and verified`), **rolls back**: it re-tags the watched refs to the
    digests last rolled out, which are still in the box's image store, and
    restarts with `latest=false`, so Coolify recreates the containers from them
    without pulling. The bad digests go in `deployed.bad`. Later runs hold at the
@@ -535,14 +541,15 @@ anchored). See `coolify-autopull.env.example`.
 and it is best-effort, not a proof of what runs:
 
 - It verifies one digest (`repo@digest`, the one this box just pulled), but
-  Coolify then pulls the **tag** itself, and the rollout check compares only the
-  image's revision label. A republish of the same commit between the verify and
-  Coolify's pull, or someone clicking Coolify's own "Restart (pull latest)",
-  can run an image this script never verified.
-- Nothing yet compares each running container's image digest with the verified
-  one and rolls back on a mismatch. Until that post-rollout comparison exists,
-  treat `enforce` as a gate on what autopull *chooses to roll out*, not a
-  guarantee about what the containers end up running.
+  Coolify then pulls the **tag** itself. A republish of the same commit between
+  the verify and Coolify's pull, or someone clicking Coolify's own "Restart
+  (pull latest)", can start an image this script never verified. After the
+  rollout reports healthy, the script therefore compares each running
+  container's image digest with the verified one and rolls back on a mismatch
+  (#212). That check runs once per rollout, not every run: a container
+  restarted onto an unverified image later by hand is caught only when the next
+  pull sees a changed digest, so `enforce` still gates the autopull path rather
+  than guaranteeing what runs at every moment.
 
 Smaller things to know:
 
