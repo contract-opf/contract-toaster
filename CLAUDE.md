@@ -15,10 +15,8 @@ issues (AGENTS.md warns). What ships and what is still stubbed:
 [docs/implementation-status.md](docs/implementation-status.md). A reviewer's
 orientation and roadmap: [docs/REVIEW-GUIDE.md](docs/REVIEW-GUIDE.md).
 
-The 2026-09-11 grind handoff
-([docs/plans/2026-09-11-afk-grind-handoff.md](docs/plans/2026-09-11-afk-grind-handoff.md))
-is **historical**; the 2026-09-08 Orbit Diner completion handoff is still the
-reference for the Review-tab rewrite itself.
+The 2026-09-08 Orbit Diner completion handoff is still the reference for the
+Review-tab rewrite itself.
 
 Architecture is `ARCHITECTURE.md`; operating procedures are `RUNBOOK.md` (note
 its published copy is scrubbed — placeholder account IDs and `company.com`).

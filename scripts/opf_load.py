@@ -200,6 +200,17 @@ class OpfDerivedMismatchError(OpfValidationError):
     JSON pointers, never a document value (see `scripts/opf_integrity.py`)."""
 
 
+class OpfCitationError(OpfValidationError):
+    """Raised when an OPF document carries a list citation (a `clause_path`
+    naming several clauses, e.g. `2, 5, 7`) that also carries a `char_span`.
+    OPF-SPEC §4 says a validator MUST reject it: a text joined from several
+    clauses has no single span, so the span would point a reader at the wrong
+    language. The schema cannot express the rule (`clause_path` is a bare
+    string). Same rule as playbook-engine's `_check_text_within_span`. The
+    message names JSON pointers only, never the `clause_path` value (see
+    `opf_integrity.list_citation_span_errors`)."""
+
+
 class OpfExtractError(OpfValidationError):
     """Raised when a `.opf.html` bundle carries no single, parseable embedded
     canonical OPF JSON block (wraps opf_html.OpfHtmlExtractError)."""
@@ -446,7 +457,8 @@ def _validate_doc(doc: dict, *, require_identity: bool) -> dict:
 
     Order is deliberate: versions first (both of them), then structure (schema),
     then sibling-id uniqueness (schema-shaped but not schema-checkable, see
-    OpfDuplicateIdError), then artifact integrity (content_hash), then
+    OpfDuplicateIdError) and the list-citation span rule (OpfCitationError,
+    OPF-SPEC §4), then artifact integrity (content_hash), then
     content safety (injection scan), then derived-section consistency
     (`opf_integrity`, QA 2026-11-03 #24: after the scan so injected text is
     named as injection, not as a mismatch it also causes). Checking a version before validating
@@ -473,6 +485,17 @@ def _validate_doc(doc: dict, *, require_identity: bool) -> dict:
         raise OpfValidationError(_describe(exc)) from None
 
     _check_duplicate_sibling_ids(doc)
+    # A list citation must not carry a char_span (OPF-SPEC §4) -- structural,
+    # like the duplicate-id check, so it runs before the content hash.
+    span_problems = opf_integrity.list_citation_span_errors(doc)
+    if span_problems:
+        shown = "; ".join(span_problems[:5]) + (
+            f"; and {len(span_problems) - 5} more" if len(span_problems) > 5 else ""
+        )
+        raise OpfCitationError(
+            f"OPF validation failed: {len(span_problems)} list citation(s) carry a char_span "
+            f"({shown}). Recompile the playbook with playbook-engine, whose validator refuses the same shape."
+        )
     # A playbook-supplied regex is vetted before anything runs it -- with the
     # structural checks, ahead of the content hash (QA 2026-10-31 item 12).
     _check_numeric_bound_patterns(doc)
