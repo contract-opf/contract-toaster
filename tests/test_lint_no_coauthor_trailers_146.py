@@ -8,18 +8,20 @@ LINT = Path(__file__).resolve().parent / "lint-no-coauthor-trailers.py"
 
 
 def _run(message: str) -> int:
-    return subprocess.run(
-        [sys.executable, str(LINT), "--stdin"], input=message, text=True,
+    return subprocess.run(  # noqa: S603
+        [sys.executable, str(LINT), "--stdin"],
+        input=message,
+        text=True,
         capture_output=True,
     ).returncode
 
 
-def test_trailer_fails():
+def test_trailer_fails() -> None:
     assert _run("fix: x\n\nCo-Authored-By: Someone <s@example.com>\n") == 1
     assert _run("fix: x\n\nCo-authored-by: Someone <s@example.com>\n") == 1
 
 
-def test_clean_message_passes():
+def test_clean_message_passes() -> None:
     assert _run("fix: x\n\nPlain body.\n") == 0
     assert _run("fix: x\n\nTalks about Co-Authored-By in prose.\n") == 0
 

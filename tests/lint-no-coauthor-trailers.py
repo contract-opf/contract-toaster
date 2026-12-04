@@ -39,9 +39,12 @@ def find_trailers(message: str) -> list[int]:
     ]
 
 
-def _git(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", *args], cwd=REPO, capture_output=True, text=True
+def _git(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+        ["git", *args],  # noqa: S607
+        cwd=REPO,
+        capture_output=True,
+        text=True,
     )
 
 
@@ -74,8 +77,7 @@ def self_test() -> bool:
 
 def main(argv: list[str]) -> int:
     if not self_test():
-        print("FAIL: scanner self-test (a matcher that matches nothing "
-              "cannot pass)")
+        print("FAIL: scanner self-test (a matcher that matches nothing cannot pass)")
         return 1
     if "--stdin" in argv:
         hits = find_trailers(sys.stdin.read())
@@ -98,8 +100,10 @@ def main(argv: list[str]) -> int:
         failures.append(".git/COMMIT_EDITMSG")
     if failures:
         for f in failures:
-            print(f"FAIL: {f} carries a Co-Authored-By trailer "
-                  "(CLAUDE.md hard rule); amend the message")
+            print(
+                f"FAIL: {f} carries a Co-Authored-By trailer "
+                "(CLAUDE.md hard rule); amend the message"
+            )
         return 1
     print(f"PASS: {len(msgs)} commit message(s) scanned, no Co-Authored-By trailer")
     return 0
