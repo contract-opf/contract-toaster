@@ -2597,16 +2597,22 @@ def generate_redline_from_blocks(
         # were refused, a systemic compiler fault (e.g. lost paragraph
         # identity) would now look like a finished flag-only review. Log the
         # refusal reason tokens -- never substance -- so it stays visible.
+        # A pen-rule refusal of an edit's derived text is a refused attempt
+        # too (follow-up to #225): without it, a batch refused only by the
+        # pen rules delivered flags-only with no operator line at all.
         refused_reasons = sorted(
             {
                 str(failure.get("reason"))
                 for failures in (*changeset_failures.values(), *edit_failures.values())
                 for failure in failures
             }
+            | {str(refusal.failure) for refusal in pen_failures.values()}
         )
         if refused_reasons:
             _LOG.warning(
-                "flags-only delivery after every attempted edit was refused: reasons=%s",
+                "flags-only delivery after every attempted edit was refused: "
+                "review_id=%s reasons=%s",
+                review_id,
                 ",".join(refused_reasons),
             )
         return {

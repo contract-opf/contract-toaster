@@ -596,6 +596,22 @@ describe('History — load states', () => {
     expect(screen.queryByTestId('review-history-error')).toBeNull();
   });
 
+  it('labels the REQUEST_CHANGE view by the decision, so a flags-only row fits it (#24)', async () => {
+    // Owner decision 2026-12-02: a REQUEST_CHANGE can finish with no redline.
+    const flagsOnly: HistoryRow = { ...MODERN, review_id: 'rev-flags', has_output: false };
+    stubRoutes({ '/api/reviews': listOf(MODERN, flagsOnly, HISTORIC) });
+    render(<ReviewHistory />);
+    expect(await screen.findByTestId('history-row-rev-flags')).toBeTruthy();
+
+    const filter = screen.getByTestId('history-filter-changes');
+    expect(filter.textContent).toBe('Changes requested');
+    expect(filter.textContent).not.toMatch(/redline/i);
+    fireEvent.click(filter);
+    expect(screen.getByTestId('history-row-rev-modern')).toBeTruthy();
+    expect(screen.getByTestId('history-row-rev-flags')).toBeTruthy();
+    expect(screen.queryByTestId('history-row-rev-historic')).toBeNull();
+  });
+
   it('filters rows by outcome chips and search query', async () => {
     stubRoutes({ '/api/reviews': listOf(MODERN, HISTORIC) });
     render(<ReviewHistory />);
@@ -608,8 +624,8 @@ describe('History — load states', () => {
     expect(screen.getByTestId('history-row-rev-historic')).toBeTruthy();
     expect(screen.queryByTestId('history-row-rev-modern')).toBeNull();
 
-    // Filter by redlines (Changes requested)
-    fireEvent.click(screen.getByTestId('history-filter-redline'));
+    // Filter by changes requested
+    fireEvent.click(screen.getByTestId('history-filter-changes'));
     expect(screen.getByTestId('history-row-rev-modern')).toBeTruthy();
     expect(screen.queryByTestId('history-row-rev-historic')).toBeNull();
 

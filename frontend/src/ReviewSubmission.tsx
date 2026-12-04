@@ -271,6 +271,14 @@ interface ReviewDetail {
   // more specific than the tracked-change copy every other unnormalizable
   // refusal still gets.
   reason_detail?: string | null;
+  // Follow-up to PR #225 (issue #24): counts-only record of model-proposed
+  // edits that could not be applied (`reviews.changes_not_applied_summary`).
+  // The console prints a fixed sentence from `refused_count`; nothing here
+  // carries a section, clause or proposed text.
+  changes_not_applied_summary?: {
+    refused_count?: number | null;
+    reasons?: string[] | null;
+  } | null;
   // Live progress (issue #447): which of the review spine's four sub-stages
   // (primary_pass / critic_pass / reconciliation / redline) is running RIGHT
   // NOW, written as each one starts and projected by get_review_detail. Null

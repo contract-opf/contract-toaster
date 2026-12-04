@@ -130,7 +130,6 @@ import document_injection_scan  # noqa: E402
 import eval_budget  # noqa: E402
 import live_smoke_eval  # noqa: E402
 import primary_review_pass  # noqa: E402
-import redline_generate  # noqa: E402
 
 # backend/src modules are top-level on sys.path here (see above) but live in a
 # package for mypy, so they are imported dynamically, as live_smoke_eval's own
@@ -735,20 +734,26 @@ def _bounded_edit_restorations(
 
 
 def app_delivers(result: dict[str, Any]) -> tuple[bool, str]:
-    """Whether the app would end this result DONE: the same test as the
-    runner's `request_change_redline_missing` (`backend/src/pipeline_runner.py`,
-    #584 as narrowed by the owner decision of 2026-12-02). A REQUEST_CHANGE the
-    spine marked flags-only is delivered DONE with no document; any other
-    REQUEST_CHANGE with no redline ends ERROR redline_not_persisted."""
+    """Whether the app would end this result DONE, by CALLING the runner's own
+    `request_change_redline_missing` (`backend/src/pipeline_runner.py`, #584 as
+    narrowed by the owner decision of 2026-12-02) rather than restating it, so
+    this report cannot drift from what the app does. A REQUEST_CHANGE the spine
+    marked flags-only is delivered DONE with no document; any other
+    REQUEST_CHANGE with no redline ends ERROR redline_not_persisted.
+
+    The runner's second argument is the persisted output key, which it has
+    exactly when there were redline bytes to persist (`_persist_redline`);
+    offline there is no store, so a result with bytes stands in a key."""
     if result.get("status") != "OK":
         return False, f"ERROR {result.get('reason')}"
-    if result.get("decision") == "REQUEST_CHANGE" and not result.get("redline_bytes"):
-        if result.get(redline_generate.FLAGS_ONLY_KEY) is True:
-            return True, "DONE: flags only, no tracked changes"
+    persisted_key = "offline-redline" if result.get("redline_bytes") else None
+    if pipeline_runner.request_change_redline_missing(result, persisted_key):
         return (
             False,
             "REQUEST_CHANGE with no redline: the runner ends it ERROR redline_not_persisted",
         )
+    if result.get("decision") == "REQUEST_CHANGE" and not result.get("redline_bytes"):
+        return True, "DONE: flags only, no tracked changes"
     return True, "DONE"
 
 

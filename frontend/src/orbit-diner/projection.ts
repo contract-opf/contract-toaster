@@ -97,6 +97,15 @@ export interface ReviewDetailLike extends ReceiptSource {
   } | null;
   failing_stage?: string | null;
   reason?: string | null;
+  /**
+   * Follow-up to PR #225 (issue #24): how many model-proposed edits could not
+   * be applied to the document, and their reason tokens. Counts only — the
+   * route never projects a section, clause or proposed text here.
+   */
+  changes_not_applied_summary?: {
+    refused_count?: number | null;
+    reasons?: string[] | null;
+  } | null;
   cancel_requested?: boolean | null;
   attorney_disposition?: string | null;
   /**
@@ -952,6 +961,15 @@ export function toReviewModel(state: ReviewProjectionState): ReviewModel {
     model.result = result;
   }
 
+  // Follow-up to PR #225: tell the attorney when a proposed edit was refused,
+  // which otherwise reads exactly like a review that proposed none.
+  if (status === 'DONE' && detail) {
+    const note = refusedEditsNote(detail);
+    if (note) {
+      model.refusedEditsNote = note;
+    }
+  }
+
   // The canonical slip, only on DONE, only from `receiptLines(detail)`.
   if (status === 'DONE' && detail) {
     model.receiptLines = receiptText(
@@ -1188,4 +1206,21 @@ export function connectReviewSubmission(cb: ReviewSubmissionCallbacks): {
     onPreferences: connectPreferences(reviewPreferenceHandlers(cb)),
     onAction: connectActions(reviewActionHandlers(cb)),
   };
+}
+
+/**
+ * Follow-up to PR #225 (issue #24): the fixed sentence the console prints when
+ * one or more model-proposed edits could not be applied to the document —
+ * a count and nothing else, never a clause, section or reason. Null when no
+ * edit was refused (or the route did not say), so a review that proposed
+ * none, or applied every one, says nothing.
+ */
+export function refusedEditsNote(detail: ReviewDetailLike): string | null {
+  const count = detail.changes_not_applied_summary?.refused_count;
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 1) {
+    return null;
+  }
+  return count === 1
+    ? '1 proposed change could not be applied to the document. Its issue is listed as a flag for you to draft by hand.'
+    : `${count} proposed changes could not be applied to the document. Their issues are listed as flags for you to draft by hand.`;
 }

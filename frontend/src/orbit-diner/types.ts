@@ -176,6 +176,9 @@ export interface ReviewModel {
   browningNote: string;
   browningSentence?: string;
   notesDisclosure?: string;
+  /** Follow-up to PR #225: fixed copy, a count only, when proposed edits
+   *  could not be applied (`refusedEditsNote`). Absent otherwise. */
+  refusedEditsNote?: string;
   /**
    * How free-text instructions relate to the playbook (issue #733). Supplied
    * by the adapter for the same reason `browningReadback` is: the wording is
