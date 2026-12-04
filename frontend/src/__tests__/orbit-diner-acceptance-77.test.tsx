@@ -60,6 +60,7 @@ import {
   openDisposition,
   pressSubmit,
   progressStep,
+  openPlaybookCatalog,
 } from './support/consoleSurface';
 
 vi.mock('../auth', () => ({
@@ -992,7 +993,9 @@ describe('#77 route 9 — the host global shortcuts, with each console dialog op
     [
       'playbooks',
       // eslint-disable-next-line @typescript-eslint/require-await
-      async () => fireEvent.click(screen.getByRole('button', { name: /browse playbooks/i })),
+      async () => {
+        await openPlaybookCatalog();
+      },
     ],
     [
       'receipt',

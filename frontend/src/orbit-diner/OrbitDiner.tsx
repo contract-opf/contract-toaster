@@ -1167,9 +1167,29 @@ export function OrbitDiner({
                   <span aria-hidden="true">
                     {selected?.display_name ?? "Choose a playbook"}
                   </span>
+                  {/* Owner request (2026-12-04): on the illustrated toaster,
+                      clicking or tapping the window opens the same styled,
+                      searchable picker the "Browse playbooks" key used to,
+                      instead of the browser's unstyled drop-down, and that
+                      key is gone from the base rail. The native select
+                      stays: it is still the keyboard and screen-reader
+                      control (arrow keys, type-ahead, Space or Alt+Down open
+                      the browser's list), so only the pointer press is
+                      redirected. The plain layout keeps both the select
+                      and the key, unchanged. */}
                   <select
                     value={p.playbookId}
                     onChange={(e) => changeBook(e.target.value)}
+                    onPointerDown={(e) => {
+                      if (plainView || e.button !== 0) return;
+                      e.preventDefault();
+                      open("playbooks", e.currentTarget);
+                    }}
+                    onMouseDown={(e) => {
+                      // Belt and braces: some engines open the native list
+                      // from mousedown even when pointerdown was cancelled.
+                      if (!plainView) e.preventDefault();
+                    }}
                     data-testid="review-playbook-dial"
                     aria-label="Playbook type"
                   >
@@ -1362,13 +1382,15 @@ export function OrbitDiner({
                 {statusText(m)}
               </div>
               <div className="od-toaster-keys">
-                <button
-                  type="button"
-                  className="od-key od-browse"
-                  onClick={(e) => open("playbooks", e.currentTarget)}
-                >
-                  Browse playbooks
-                </button>
+                {plainView && (
+                  <button
+                    type="button"
+                    className="od-key od-browse"
+                    onClick={(e) => open("playbooks", e.currentTarget)}
+                  >
+                    Browse playbooks
+                  </button>
+                )}
                 {m.hasOutput ? (
                   <Key
                     testId="review-download-button"

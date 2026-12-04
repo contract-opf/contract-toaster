@@ -40,7 +40,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import ReviewSubmission from '../ReviewSubmission';
 import { essentialPlates, toasterVariant } from '../orbit-diner/artworkGate';
 import { CONSOLE_PHONE_MAX_PX } from '../orbit-diner/consoleWidth';
@@ -57,6 +57,7 @@ vi.mock('../toaster/sounds', async (importOriginal) => {
   return { ...actual, playMotionEvent: vi.fn(actual.playMotionEvent) };
 });
 import { playMotionEvent } from '../toaster/sounds';
+import { openPlaybookCatalog } from './support/consoleSurface';
 
 /** The exact sentence N5 specifies. Written out, not imported: this file is
  *  where the ticket's wording is pinned, and a constant shared with the
@@ -428,8 +429,7 @@ describe('issue #738 (N4) — the plain layout is the waiting room, and it works
   it('defers the switch while an overlay is open, and takes it when it closes', async () => {
     await mount();
     reportWidth(1272);
-    fireEvent.click(screen.getByRole('button', { name: /browse playbooks/i }));
-    await screen.findByRole('dialog');
+    await openPlaybookCatalog();
 
     await decodeAll();
     expect(isPlain()).toBe(true);
@@ -563,5 +563,41 @@ describe('issue #738 — a variant change keeps the art it already has', () => {
     // The reviewer cannot be offered a switch back to an illustration that is
     // not there.
     expect(screen.getByRole('button', { name: /^(Plain|Illustrated) controls$/ })).toBeDisabled();
+  });
+});
+
+describe('owner request 2026-12-04 — the playbook window opens the styled picker', () => {
+  it('in the plain layout keeps the Browse playbooks key and the native list', async () => {
+    await mount();
+    expect(isPlain()).toBe(true);
+    expect(screen.getByRole('button', { name: /browse playbooks/i })).toBeInTheDocument();
+
+    // A pointer press on the select is left to the browser: no dialog opens.
+    fireEvent.pointerDown(screen.getByTestId('review-playbook-dial'), { button: 0 });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('on the illustrated toaster drops the key and opens the picker from the window', async () => {
+    await mount();
+    reportWidth(1272);
+    await decodeAll();
+    expect(isPlain()).toBe(false);
+
+    expect(screen.queryByRole('button', { name: /browse playbooks/i })).toBeNull();
+
+    const dial = screen.getByTestId('review-playbook-dial');
+    // The native select is still the keyboard and screen-reader control.
+    expect(dial.tagName).toBe('SELECT');
+    expect(dial).toHaveAccessibleName('Playbook type');
+
+    // A secondary-button press is left alone.
+    fireEvent.pointerDown(dial, { button: 2 });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // A primary press opens the styled picker instead of the native list.
+    const pressed = fireEvent.pointerDown(dial, { button: 0 });
+    expect(pressed).toBe(false); // default prevented
+    const overlay = await screen.findByRole('dialog');
+    expect(within(overlay).getByText(/choose the playbook to apply/i)).toBeInTheDocument();
   });
 });

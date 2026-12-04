@@ -29,6 +29,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import ReviewSubmission from '../ReviewSubmission';
 import { LAST_PLAYBOOK_STORAGE_KEY } from '../lastPlaybook';
+import { openPlaybookCatalog } from './support/consoleSurface';
 
 vi.mock('aws-amplify/auth', () => ({
   // eslint-disable-next-line @typescript-eslint/require-await
@@ -144,8 +145,7 @@ async function expectNoExplanation(): Promise<void> {
   expect(screen.queryByText(/we picked/i)).toBeNull();
   expect(screen.queryByRole('button', { name: /undo/i })).toBeNull();
 
-  fireEvent.click(screen.getByRole('button', { name: /browse playbooks/i }));
-  const overlay = await screen.findByRole('dialog');
+  const overlay = await openPlaybookCatalog();
   // The neutral line every reviewer sees, whoever chose the playbook.
   expect(within(overlay).getByText(/choose the playbook to apply/i)).toBeInTheDocument();
   expect(within(overlay).queryByText(/selected from preflight/i)).toBeNull();
