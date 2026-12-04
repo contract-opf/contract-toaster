@@ -993,7 +993,13 @@ export default function ReviewHistory(): React.ReactElement {
                   <th>Models used</th>
                   <th>Instructions</th>
                   <th>Documents</th>
-                  <th>Disposition</th>
+                  <th>
+                    Our verdict on the toaster&apos;s review
+                    <br />
+                    <small className="ct-muted" data-testid="history-disposition-hint">
+                      Optional, for tracking quality. Not the other side&apos;s response.
+                    </small>
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -1264,6 +1270,13 @@ export default function ReviewHistory(): React.ReactElement {
                             )}
                           </td>
                           {/*
+                            Owner request (2026-12-04): the glyphs (✎ ▤ ↻) did
+                            not read on their own, so each control now shows a
+                            short word — "Redline", "Original", "Run again" —
+                            and keeps its fuller accessible name, which
+                            contains that word (WCAG 2.5.3, label in name).
+                            The absent marks below are unchanged.
+
                             Issue #668: the two downloads are marks, not
                             sentences, and the two "there is nothing here"
                             sentences are marks too. Both downloads keep a
@@ -1286,7 +1299,7 @@ export default function ReviewHistory(): React.ReactElement {
                                   data-testid={`history-download-output-${row.review_id}`}
                                   onClick={() => void downloadDocument(row.review_id, 'output')}
                                 >
-                                  ✎
+                                  Redline
                                 </CtIconButton>
                               ) : (
                                 <AbsentMark
@@ -1296,13 +1309,13 @@ export default function ReviewHistory(): React.ReactElement {
                               )}
                               {row.has_input ? (
                                 <CtIconButton
-                                  label="Download the input document"
-                                  title="Download the input document"
+                                  label="Download the original document"
+                                  title="Download the original document"
                                   disabled={isBusy}
                                   data-testid={`history-download-input-${row.review_id}`}
                                   onClick={() => void downloadDocument(row.review_id, 'input')}
                                 >
-                                  ▤
+                                  Original
                                 </CtIconButton>
                               ) : (
                                 <AbsentMark
@@ -1341,7 +1354,7 @@ export default function ReviewHistory(): React.ReactElement {
                                 data-testid={`history-run-again-${row.review_id}`}
                                 onClick={() => runAgainFromRow(row.review_id)}
                               >
-                                ↻
+                                Run again
                               </CtIconButton>
                             </div>
                             {/* The 410-Gone retention message stays PROSE and
@@ -1391,7 +1404,7 @@ export default function ReviewHistory(): React.ReactElement {
                                 <div
                                   className="ct-actions"
                                   role="group"
-                                  aria-label="Record how this review landed"
+                                  aria-label="Record our verdict on the toaster's review"
                                 >
                                   {DISPOSITION_CHOICES.map((choice) => (
                                     <CtButton

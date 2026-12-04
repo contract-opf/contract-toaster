@@ -78,7 +78,7 @@ export const DISPOSITION_NOT_RECORDED = 'Not recorded';
  * never disagree about what a value means. */
 const DISPOSITION_DISPLAY_LABELS: Record<AttorneyDisposition, string> = {
   ACCEPTED: 'Accepted',
-  EDITED: 'Accepted with changes',
+  EDITED: 'Accepted with edits',
   REJECTED: 'Rejected',
 };
 

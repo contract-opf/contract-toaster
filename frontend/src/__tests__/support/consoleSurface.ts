@@ -167,7 +167,7 @@ export async function openDisposition(): Promise<HTMLElement> {
   return waitFor(() => {
     const [inline] = screen.queryAllByTestId('review-disposition');
     if (inline) return inline;
-    const key = screen.queryByRole('button', { name: /record outcome/i });
+    const key = screen.queryByRole('button', { name: /record verdict/i });
     if (key) fireEvent.click(key);
     throw new Error('the disposition overlay is not open yet');
   });

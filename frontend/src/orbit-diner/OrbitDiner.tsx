@@ -862,8 +862,11 @@ export function OrbitDiner({
       {" "}
       {canDispose(m) && (
         <div className="od-disposition" data-testid="review-disposition">
-          <h2>Record the outcome</h2>
-          <p>This becomes part of the review’s record.</p>
+          <h2>Our verdict on the toaster’s review</h2>
+          <p>
+            Optional, for tracking quality. Not the other side’s response.
+            This becomes part of the review’s record.
+          </p>
           {m.disposition?.recorded ? (
             <p
               className="od-stamp"
@@ -1683,10 +1686,10 @@ export function OrbitDiner({
                 )}
                 {canDispose(m) && (
                   <Key
-                    title="Record how this review was used"
+                    title="Record our verdict on the toaster’s review"
                     onClick={() => open("disposition")}
                   >
-                    Record outcome
+                    Record verdict
                   </Key>
                 )}
                 <Key
@@ -2128,7 +2131,7 @@ export function OrbitDiner({
                   : modal === "record"
                     ? "Review record"
                     : modal === "disposition"
-                      ? "Record outcome"
+                      ? "Our verdict"
                       : modal === "cover"
                         ? "Cover note"
                         : "Keyboard shortcuts"}
