@@ -278,8 +278,27 @@ export async function choosePlaybook(playbookId: string): Promise<void> {
   });
 }
 
-/** The searchable playbook catalog, behind "Browse playbooks". */
+/**
+ * Press the toaster's playbook window with a pointer. On the illustrated
+ * toaster that opens the styled playbook picker instead of the native list
+ * (owner request, 2026-12-04).
+ */
+export function pressPlaybookWindow(): void {
+  fireEvent.pointerDown(screen.getByTestId('review-playbook-dial'), {
+    button: 0,
+    pointerType: 'mouse',
+  });
+}
+
+/**
+ * The searchable playbook catalog. The plain layout reaches it through the
+ * "Browse playbooks" key; the illustrated toaster has no such key, and its
+ * playbook window opens the catalog instead.
+ */
 export async function openPlaybookCatalog(): Promise<HTMLElement> {
-  fireEvent.click(await screen.findByRole('button', { name: /browse playbooks/i }));
+  await screen.findByTestId('review-playbook-dial');
+  const key = screen.queryByRole('button', { name: /browse playbooks/i });
+  if (key) fireEvent.click(key);
+  else pressPlaybookWindow();
   return screen.findByRole('dialog');
 }

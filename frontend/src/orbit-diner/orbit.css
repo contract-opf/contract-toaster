@@ -2361,6 +2361,12 @@
   top: 39%;
   height: 32%;
 }
+/* Owner request (2026-12-04): the setting keys and the till keys overhung
+   the bottom of the register's cutouts. They are shorter here (36px and
+   40px) so both rows sit inside the art. That is below the 44px house
+   target for this one cluster, still well above WCAG 2.5.8's 24px minimum.
+   The legends and the gap tighten to match. Checked by eye against the
+   register plate, since jsdom cannot see CSS. */
 .od-radio-key > span {
   min-height: 44px;
 }
@@ -2377,6 +2383,32 @@
   padding: 8px 5px;
   font-size: 14px !important;
   line-height: 1.1;
+}
+@container od-console (min-width: 561px) {
+  .od-console:not(.od-plain) .od-register-controls {
+    gap: 5px;
+  }
+  .od-console:not(.od-plain) .od-register-controls legend {
+    margin-bottom: 3px;
+    line-height: 18px;
+  }
+  .od-console:not(.od-plain) .od-register-controls .od-radio-key > span {
+    min-height: 36px;
+    padding-top: 6px;
+    padding-bottom: 5px;
+  }
+  .od-console:not(.od-plain) .od-till {
+    top: 79%;
+    height: 12%;
+  }
+  .od-console:not(.od-plain) .od-till .od-key {
+    min-height: 40px;
+    padding: 9px 5px 3px;
+    line-height: 1.05;
+  }
+  .od-console:not(.od-plain) .od-till .od-key-state {
+    margin-top: 1px;
+  }
 }
 .od-key-state {
   display: block;
