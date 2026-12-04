@@ -123,7 +123,7 @@ describe('ReviewSubmission — disposition capture (issue #486)', () => {
     expect(block.textContent).toContain(
       // Optional, neutral, and about the record rather than about the reader
       // (issue #733).
-      'Record the outcome',
+      'Our verdict on the toaster’s review',
     );
     expect(screen.getByTestId('review-disposition-accepted')).toBeInTheDocument();
     expect(screen.getByTestId('review-disposition-edited')).toBeInTheDocument();
@@ -321,7 +321,7 @@ describe('ReviewHistory — the Disposition column (issue #486)', () => {
     render(<ReviewHistory />);
 
     const value = await screen.findByTestId('history-disposition-value-rev-h1');
-    expect(value.textContent).toContain('Accepted with changes');
+    expect(value.textContent).toContain('Accepted with edits');
   });
 
   it('is settable from the row, and updates in place without re-fetching the list', async () => {

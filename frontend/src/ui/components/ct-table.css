@@ -85,3 +85,15 @@ ct-table tbody tr:hover {
   text-align: center;
   color: var(--ct-text-muted);
 }
+
+/* A one-line hint under a column heading (owner request, 2026-12-04: the
+   History tab's verdict column). The heading above is set in bold capitals;
+   the hint is ordinary sentence text, so it undoes the heading's case,
+   weight and tracking. Display block so it sits on its own line. */
+ct-table thead th .ct-th-hint {
+  display: block;
+  margin-top: 2px;
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+}

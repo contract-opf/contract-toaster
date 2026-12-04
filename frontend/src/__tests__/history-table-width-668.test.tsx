@@ -323,7 +323,7 @@ describe('#668 — in-row prose becomes controls and marks that carry an accessi
     expect(toggle.getAttribute('aria-pressed')).toBe('true');
   });
 
-  it('both downloads are icon controls with distinct accessible names', async () => {
+  it('both downloads are short-word controls with distinct accessible names', async () => {
     stubReviews(OPENROUTER);
     render(<ReviewHistory />);
     await screen.findByTestId('history-actions-rev-openrouter');
@@ -335,9 +335,15 @@ describe('#668 — in-row prose becomes controls and marks that carry an accessi
     // name, so the names must not collide — that is the whole risk of
     // trading words for glyphs.
     expect(screen.getByRole('button', { name: /download the redline/i })).toBe(redline);
-    expect(screen.getByRole('button', { name: /download the input document/i })).toBe(input);
+    expect(screen.getByRole('button', { name: /download the original document/i })).toBe(input);
     expect(redline.getAttribute('aria-label')).not.toBe(input.getAttribute('aria-label'));
-    expect(redline.textContent).not.toMatch(/redline/i);
+    // Owner request (2026-12-04): the glyphs did not read on their own, so
+    // each control shows one short word, and that word is part of its
+    // accessible name (WCAG 2.5.3, label in name).
+    expect(redline.textContent?.trim()).toBe('Redline');
+    expect(input.textContent?.trim()).toBe('Original');
+    expect(redline.getAttribute('aria-label')).toMatch(/redline/i);
+    expect(input.getAttribute('aria-label')).toMatch(/original/i);
   });
 
   it('“no redline was produced” survives as an accessible name, not as a sentence in the cell', async () => {

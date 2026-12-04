@@ -1132,6 +1132,52 @@
 }
 .od-dialog-heading h2 {
   margin: 0;
+  /* The global `h2` rule in styles/base.css paints headings in the app
+     shell's light text colour, which on this cream paper read as nearly
+     invisible (owner report, 2026-12-04). Take the dialog's own ink. */
+  color: inherit;
+}
+/* The receipt pop-up is the same torn-off slip as the History tab's receipt
+   (styles/app.css, `.toaster-receipt__paper`): a ragged bottom edge, drawn
+   rather than imaged. Owner request, 2026-12-04. The other pop-ups share
+   `.od-dialog` and keep their plain card. The bottom radius goes, because a
+   torn edge has no corner, and the paper gets room so no content sits in the
+   teeth. jsdom runs with `css: false`, so no test can see this rule. */
+.od-dialog[data-part="receipt-dialog"] {
+  border-radius: 8px 8px 0 0;
+  border-bottom: 0;
+  clip-path: polygon(
+    0 0,
+    100% 0,
+    100% calc(100% - 10px),
+    95.8333% 100%,
+    91.6667% calc(100% - 10px),
+    87.5% 100%,
+    83.3333% calc(100% - 10px),
+    79.1667% 100%,
+    75% calc(100% - 10px),
+    70.8333% 100%,
+    66.6667% calc(100% - 10px),
+    62.5% 100%,
+    58.3333% calc(100% - 10px),
+    54.1667% 100%,
+    50% calc(100% - 10px),
+    45.8333% 100%,
+    41.6667% calc(100% - 10px),
+    37.5% 100%,
+    33.3333% calc(100% - 10px),
+    29.1667% 100%,
+    25% calc(100% - 10px),
+    20.8333% 100%,
+    16.6667% calc(100% - 10px),
+    12.5% 100%,
+    8.33333% calc(100% - 10px),
+    4.16667% 100%,
+    0 calc(100% - 10px)
+  );
+}
+.od-dialog[data-part="receipt-dialog"] .od-dialog-paper {
+  padding-bottom: 44px;
 }
 .od-dialog-heading .od-key {
   flex: 0 0 auto;

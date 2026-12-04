@@ -1004,7 +1004,7 @@ describe('#77 route 9 — the host global shortcuts, with each console dialog op
     [
       'disposition',
       // eslint-disable-next-line @typescript-eslint/require-await
-      async () => fireEvent.click(screen.getByRole('button', { name: /record outcome/i })),
+      async () => fireEvent.click(screen.getByRole('button', { name: /record verdict/i })),
     ],
   ])('reaches nothing behind the %s dialog, and Escape closes it', async (modal, openIt) => {
     stubServer({
