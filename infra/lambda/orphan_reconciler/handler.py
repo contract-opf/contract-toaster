@@ -35,8 +35,10 @@ Environment variables:
                                submission is considered stale (default 120)
 """
 
+import logging
 import os
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import boto3
@@ -48,6 +50,32 @@ SEMAPHORE_TABLE = os.environ.get("SEMAPHORE_TABLE", "")
 DAILY_SPEND_TABLE = os.environ.get("DAILY_SPEND_TABLE", "")
 STATE_MACHINE_ARN = os.environ.get("STATE_MACHINE_ARN", "")
 STALE_PENDING_THRESHOLD_SECONDS = int(os.environ.get("STALE_PENDING_THRESHOLD_SECONDS", "120"))
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+# ---------------------------------------------------------------------------
+# Per-run scan caps (issue #229).
+#
+# DynamoDB applies a FilterExpression AFTER reading up to 1 MB, so one scan()
+# call only ever sees the first page; orphans past it were silently invisible.
+# Both reconcile scans now follow LastEvaluatedKey, bounded per run so the
+# Lambda stays inside its timeout. pipeline-stack.ts sets the function timeout
+# to 2 minutes (120 s) on a 2-minute schedule; the two scans run back to back,
+# so each gets a 45 s budget (90 s total, 30 s headroom for the final item and
+# the Lambda cold start). The page cap is the second bound, for a table whose
+# pages are cheap to read and quick to filter. Whichever is hit first stops the
+# scan and logs a WARNING line starting "orphan_reconciler scan cap reached".
+#
+# Resume semantics: nothing is persisted. The next run re-scans from the start.
+# That is safe and converges, because every row a run reconciles stops matching
+# the filter (it gains an execution_arn, or leaves PENDING/RUNNING), so the
+# unreconciled rows move toward the front of later runs. A table with more than
+# MAX_SCAN_PAGES pages of rows that match the filter but are legitimately
+# skipped (e.g. young submissions, or reviews still RUNNING) would starve the
+# tail; the stale-PENDING alarm (#57) remains the backstop for that.
+MAX_SCAN_PAGES = int(os.environ.get("RECONCILER_MAX_SCAN_PAGES", "25"))
+SCAN_TIME_BUDGET_SECONDS = float(os.environ.get("RECONCILER_SCAN_TIME_BUDGET_SECONDS", "45"))
 
 # ---------------------------------------------------------------------------
 # Cost-model constants (issue #189 fix) -- MIRROR of backend/src/reviews.py
@@ -328,18 +356,53 @@ def _ensure_execution_started(submission: dict[str, Any]) -> str:
     return arn
 
 
+def _scan_items(table: Any, label: str, **scan_kwargs: Any) -> Iterator[dict[str, Any]]:
+    """Yield every matching item, following LastEvaluatedKey page by page.
+
+    Bounded by MAX_SCAN_PAGES and SCAN_TIME_BUDGET_SECONDS (see the constants
+    block). On hitting either cap it logs and stops; the next run starts over.
+    The time budget is measured across the consumer's work between pages too,
+    since this is a lazy generator."""
+    started = time.monotonic()
+    start_key: dict[str, Any] | None = None
+    pages = 0
+    while True:
+        kwargs = dict(scan_kwargs)
+        if start_key is not None:
+            kwargs["ExclusiveStartKey"] = start_key
+        resp = table.scan(**kwargs)
+        pages += 1
+        yield from resp.get("Items", [])
+        start_key = resp.get("LastEvaluatedKey")
+        if not start_key:
+            return
+        elapsed = time.monotonic() - started
+        if pages >= MAX_SCAN_PAGES or elapsed >= SCAN_TIME_BUDGET_SECONDS:
+            logger.warning(
+                "orphan_reconciler scan cap reached: table=%s pages=%d elapsed_s=%.1f "
+                "max_pages=%d budget_s=%.0f; remaining pages deferred to the next run",
+                label,
+                pages,
+                elapsed,
+                MAX_SCAN_PAGES,
+                SCAN_TIME_BUDGET_SECONDS,
+            )
+            return
+
+
 def _reconcile_arnless_submissions() -> list[str]:
     """Re-drive 'ensure execution started' for stale ARN-less submissions."""
     table = _ddb().Table(REVIEW_SUBMISSIONS_TABLE)
     now = int(time.time())
     redriven: list[str] = []
 
-    # Scan is acceptable here: this table is small (one row per submission
-    # attempt) and the reconciler runs on a short schedule, not per-request.
-    resp = table.scan(
+    # Scan is acceptable here (one row per submission attempt, short schedule,
+    # not per-request) but it MUST page: see _scan_items and issue #229.
+    for submission in _scan_items(
+        table,
+        "review_submissions",
         FilterExpression="attribute_not_exists(execution_arn)",
-    )
-    for submission in resp.get("Items", []):
+    ):
         created_at = int(submission.get("created_at", now))
         age_seconds = now - created_at
         if age_seconds < STALE_PENDING_THRESHOLD_SECONDS:
@@ -368,12 +431,13 @@ def _reconcile_dead_executions() -> list[str]:
     reviews_table = _ddb().Table(REVIEWS_TABLE)
     resolved: list[str] = []
 
-    resp = reviews_table.scan(
+    for review in _scan_items(
+        reviews_table,
+        "reviews",
         FilterExpression="#status IN (:pending, :running) AND attribute_exists(execution_arn)",
         ExpressionAttributeNames={"#status": "status"},
         ExpressionAttributeValues={":pending": "PENDING", ":running": "RUNNING"},
-    )
-    for review in resp.get("Items", []):
+    ):
         review_id = review["review_id"]
         execution_arn = review["execution_arn"]
         try:
