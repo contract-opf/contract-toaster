@@ -51,6 +51,7 @@ import { canonicalStatus, describeOutcome } from '../outcome';
 import type { PreflightResult } from '../preflight';
 import { browningSetting, type BrowningLevel } from '../toaster/browning';
 import { criticDeltaCounts } from '../toaster/criticDelta';
+import { precedentLine, precedentRows } from '../toaster/precedentRows';
 import { receiptLines, receiptText, type ReceiptSource } from '../toaster/receipt';
 import type { ActionHandlers, PreferenceHandlers } from './connect';
 import { connectActions, connectPreferences } from './connect';
@@ -565,6 +566,16 @@ function projectResult(
   // count is unknown, which is not the same as zero.
   if (Array.isArray(detail.issues)) {
     result.issueCount = detail.issues.length;
+  }
+  // Issue #196: the precedent basis per finding, as ready-to-print lines.
+  // Absent (not an empty list) when no finding carries a verdict.
+  const precedent = precedentRows(detail.issues).map((row) => ({
+    position: row.position,
+    text: precedentLine(row),
+    resolved: row.kind === 'resolved',
+  }));
+  if (precedent.length > 0) {
+    result.precedent = precedent;
   }
   const delta = detail.critic_delta;
   if (delta) {

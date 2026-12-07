@@ -120,6 +120,7 @@ import {
   CtToolbar,
 } from './ui/react';
 import { ToastReceipt } from './toaster/ToastReceipt';
+import { PrecedentBasis } from './toaster/PrecedentBasis';
 import type { ReceiptSource } from './toaster/receipt';
 
 // ---------------------------------------------------------------------------
@@ -1496,6 +1497,10 @@ export default function ReviewHistory(): React.ReactElement {
                                     review={guidanceState.detail}
                                     playbookName={row.playbook_id}
                                   />
+                                  {/* Issue #196: the precedent behind each
+                                      change, escaped text; nothing on a
+                                      review with no verdict. */}
+                                  <PrecedentBasis issues={guidanceState.detail.issues} />
                                 </div>
                               )}
                               {/*

@@ -480,3 +480,17 @@
     animation: none !important;
   }
 }
+
+/* Issue #196: the History detail's precedent basis list. 14px floor; a long
+   opaque basis wraps inside the column. */
+.toaster-precedent-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.25rem;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}

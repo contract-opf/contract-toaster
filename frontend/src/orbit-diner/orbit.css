@@ -3058,3 +3058,15 @@
     transparent
   );
 }
+/* Issue #196. The precedent basis list: a plain stack of lines at the 14px
+   floor (`.od-fine` carries the size and colour); a long opaque basis wraps
+   rather than widening the card. */
+.od-precedent-list {
+  list-style: none;
+  margin: 0 0 18px;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
