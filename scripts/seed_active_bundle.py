@@ -92,7 +92,31 @@ def seed_active_bundle(
             "active_release_bundle_hash": seeded_hash,
         }
     )
+    _refresh_catalog_entry(playbook_id, dynamodb_resource)
     return seeded_hash
+
+
+def _refresh_catalog_entry(playbook_id: str, dynamodb_resource: Any) -> None:
+    """Keep the catalog record (issue #118) true: this seed is a writer of
+    `playbooks.active_release_bundle_hash`, and `GET /api/playbooks` reads the
+    record rather than the row. The backend package is imported lazily and its
+    absence is tolerated: a seed run from an image that carries only `scripts/`
+    has no catalog to maintain, and `scripts/rebuild_playbook_catalog.py`
+    repairs it."""
+    backend_root = str(REPO_ROOT / "backend")
+    if backend_root not in sys.path:
+        sys.path.insert(0, backend_root)
+    try:
+        from src import playbook_versions
+    except ImportError:
+        return
+    try:
+        playbook_versions.refresh_catalog_entry(playbook_id, dynamodb_resource)
+    except Exception as exc:  # noqa: BLE001 -- the seed's own write has committed; never fail it
+        print(
+            f"WARNING: catalog entry not refreshed ({type(exc).__name__}); rebuild it",
+            file=sys.stderr,
+        )
 
 
 def main() -> int:

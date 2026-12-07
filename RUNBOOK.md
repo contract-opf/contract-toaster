@@ -354,6 +354,18 @@ To return to an earlier version, use **Roll back** on it (offered only on a
 `retired` version, i.e. one that was active before). See the next section for
 what that does and does not do.
 
+**Seeding the playbook catalog record (once per existing deployment, issue
+#118).** `GET /api/playbooks` reads one maintained record in the `playbooks`
+table instead of scanning `playbook_versions`. Upload, activate, rollback, the
+notes edit, rename and remove keep it current, but a deployment that already
+held playbooks has none until it is rebuilt: its DB-created playbooks are
+missing from the review dial and the registry's own show as "coming soon". The
+Docker Compose bootstrap rebuilds it on every start. On AWS run
+`python3 scripts/rebuild_playbook_catalog.py` once after the deploy, with
+`PLAYBOOKS_TABLE` and `PLAYBOOK_VERSIONS_TABLE` set (and credentials for the
+environment); it is safe to re-run, and it is also the repair if a refresh
+failure was logged (`CATALOG: could not refresh the catalog entry`).
+
 ### Rolling back a bad playbook or prompt
 
 When an active playbook version is producing wrong output (a hard rejection

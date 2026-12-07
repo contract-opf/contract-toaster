@@ -81,6 +81,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from moto import mock_aws  # noqa: E402
 
 import seed_active_bundle  # noqa: E402
+import src.playbook_versions as playbook_versions  # noqa: E402
 import src.review_routes as review_routes  # noqa: E402
 
 ACTIVE_PLAYBOOK_ID = "synthetic-generic"  # genuinely registered + valid on disk (repo fixture)
@@ -162,6 +163,13 @@ class PlaybookCatalogEndpointTestBase(unittest.TestCase):
         if notes is not None:
             item["notes"] = notes
         self.versions_table.put_item(Item=item)
+        self._refresh_catalog(playbook_id)
+
+    def _refresh_catalog(self, playbook_id: str) -> None:
+        """These tests write rows directly instead of going through the
+        lifecycle functions; the catalog record (issue #118) is what
+        `GET /api/playbooks` reads, so refresh it as every real writer does."""
+        playbook_versions.refresh_catalog_entry(playbook_id, self.ddb)
 
 
 class PlaybookCatalogEndpointTest(PlaybookCatalogEndpointTestBase):
@@ -286,6 +294,7 @@ class PlaybookCatalogNotesTest(PlaybookCatalogEndpointTestBase):
         self.versions_table.put_item(
             Item={"playbook_id": ACTIVE_PLAYBOOK_ID, "version": "1.0.0", "status": "active"}
         )
+        self._refresh_catalog(ACTIVE_PLAYBOOK_ID)
         response = self.client.get("/api/playbooks")
         entries = {p["playbook_id"]: p for p in response.json()["playbooks"]}
         self.assertEqual(entries[ACTIVE_PLAYBOOK_ID]["notes"], "")
@@ -425,6 +434,7 @@ class PlaybookCatalogDbOnlyPlaybookTest(PlaybookCatalogEndpointTestBase):
         playbooks_table.put_item(
             Item={"playbook_id": self.DB_ONLY_ID, "active_release_bundle_hash": content_hash}
         )
+        self._refresh_catalog(self.DB_ONLY_ID)
 
         response = self.client.get("/api/playbooks")
         entries = {p["playbook_id"]: p for p in response.json()["playbooks"]}
@@ -439,6 +449,7 @@ class PlaybookCatalogDbOnlyPlaybookTest(PlaybookCatalogEndpointTestBase):
         self._put_version_row(self.DB_ONLY_ID, "1.0.0", status="draft")
         playbooks_table = self.ddb.Table(os.environ["PLAYBOOKS_TABLE"])
         playbooks_table.put_item(Item={"playbook_id": self.DB_ONLY_ID, "removed": True})
+        self._refresh_catalog(self.DB_ONLY_ID)
 
         response = self.client.get("/api/playbooks")
         ids = [p["playbook_id"] for p in response.json()["playbooks"]]
@@ -450,6 +461,7 @@ class PlaybookCatalogDbOnlyPlaybookTest(PlaybookCatalogEndpointTestBase):
         playbooks_table.put_item(
             Item={"playbook_id": self.DB_ONLY_ID, "display_name": "Custom Name"}
         )
+        self._refresh_catalog(self.DB_ONLY_ID)
 
         response = self.client.get("/api/playbooks")
         entries = {p["playbook_id"]: p for p in response.json()["playbooks"]}

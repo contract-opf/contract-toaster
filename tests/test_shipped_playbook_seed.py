@@ -172,7 +172,7 @@ class FakePlaybooksTable:
     def __init__(self):
         self.items: dict[str, dict[str, Any]] = {}
 
-    def get_item(self, Key):
+    def get_item(self, Key, ConsistentRead=False):  # noqa: ARG002, N803 - boto3 kwarg shape
         item = self.items.get(Key["playbook_id"])
         return {"Item": item} if item else {}
 
@@ -191,6 +191,10 @@ class FakePlaybooksTable:
         item = self.items.setdefault(Key["playbook_id"], dict(Key))
         names = ExpressionAttributeNames or {}
         values = ExpressionAttributeValues or {}
+        if UpdateExpression.strip().startswith("REMOVE"):
+            # Issue #118: the catalog record's entry is dropped this way.
+            item.pop(names.get(UpdateExpression.split("REMOVE", 1)[1].strip()), None)
+            return
         set_clause = UpdateExpression.split("SET", 1)[1]
         for assignment in set_clause.split(","):
             field_token, _, val_token = assignment.strip().partition("=")
@@ -279,8 +283,8 @@ class FakePlaybookVersionsTable:
         return {"Items": items}
 
     def scan(self, **_kwargs):
-        # Issue #485/#490: `playbook_versions.list_all_version_playbook_ids`
-        # (the catalog's DB-only-playbook union) does a full table scan.
+        # Issue #485/#490: `playbook_versions.rebuild_playbook_catalog`
+        # (the offline catalog backfill, issue #118) does a full table scan.
         # This fake never holds enough rows to need real pagination, so one
         # call always returns everything and no `LastEvaluatedKey`.
         return {"Items": list(self.items.values())}

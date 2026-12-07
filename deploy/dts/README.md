@@ -149,7 +149,10 @@ DynamoDB tables (+ the `reviews.owner_sub-index`, `reviews.status-index` and
 buckets, seeds any registry-declared mock-pipeline redline fixture into MinIO,
 seeds the demo users (first bootstrap only, below), and installs + activates
 the playbook the image ships with — **Synthetic NDA Sample**, the only
-contract type a fresh deployment serves.
+contract type a fresh deployment serves. Last, it rebuilds the playbook
+catalog record that `GET /api/playbooks` reads in one `GetItem` (issue #118),
+so a deployment that already held playbooks when that change shipped lists
+them without anyone re-saving each one; it is idempotent and runs every start.
 
 ### Demo users, seeded once
 
