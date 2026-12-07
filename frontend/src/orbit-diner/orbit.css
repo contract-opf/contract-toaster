@@ -936,6 +936,17 @@
   margin: 0 0 6px;
   overflow-wrap: anywhere;
 }
+/* "Reviewing as" on the preflight ticket (issues #48 / #176): the one line a
+   reviewer must be able to sanity-check before spend, so it is set just under
+   the ticket's title size (19px) rather than as another stat. A guess also takes
+   .od-warning's amber rule, which is why the two carry the same weight. A
+   long party name breaks anywhere rather than widening the ticket. */
+.od-reviewing-as {
+  font-size: 17px;
+  line-height: 1.35;
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
 .od-ticket-stat {
   font-family:
     IBM Plex Mono,

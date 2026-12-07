@@ -2911,6 +2911,25 @@ export default function ReviewSubmission(): React.ReactElement {
         if (notesMode !== DEFAULT_NOTES_MODE) {
           formData.append('notes_mode', notesMode);
         }
+        // Issues #176 / #48: the counterparty the preflight card showed for
+        // THIS file ("Reviewing as ..."), carried to the review through the
+        // submission rather than held anywhere new — no storage key, and no
+        // second detection. Only while the preflight on screen belongs to the
+        // file being submitted (a stale card for a previous file is never
+        // sent). The server treats it as untrusted: it can only ever exempt
+        // a name the document itself carries. Overriding it is the
+        // instructions field's job, so nothing structured travels back.
+        if (
+          preflight?.counterpartyParty &&
+          preflightResponseFor.current !== null &&
+          preflightResponseFor.current === preflightFor.current
+        ) {
+          formData.append('counterparty_name', preflight.counterpartyParty);
+          formData.append(
+            'counterparty_is_guess',
+            preflight.counterpartyIsGuess ? 'true' : 'false',
+          );
+        }
 
         const response = await Promise.race([
           authorizedFetch('/api/reviews', {
@@ -2996,6 +3015,7 @@ export default function ReviewSubmission(): React.ReactElement {
       playbookId,
       playbooks,
       costEstimate,
+      preflight,
       stopPolling,
       toasterGuidance,
       clearReviewChannels,
@@ -3896,6 +3916,23 @@ export default function ReviewSubmission(): React.ReactElement {
       .join(' ');
     return clause ? `This ${clause}.` : undefined;
   })();
+  // Issues #48 / #176: "Reviewing as: <party> (<role>)", composed HERE with
+  // the rest of the card's sentences. A guess is stated in the same sentence
+  // as the name, never in a separate softer line: a confident-looking
+  // binding that was a coin flip is the one way this display fails. Every
+  // string is a plain text node downstream.
+  const preflightReviewingAs = (() => {
+    if (!preflight || preflight.classification !== 'ok') return undefined;
+    if (!preflight.counterpartyParty) {
+      return 'Not identified. If it matters, say who you are reviewing as in Special instructions.';
+    }
+    const role = preflight.counterpartyRole
+      ? ` (${preflight.counterpartyRole})`
+      : ' (role not identified)';
+    return preflight.counterpartyIsGuess
+      ? `${preflight.counterpartyParty}${role}. This is a guess. If it is wrong, say so in Special instructions.`
+      : `${preflight.counterpartyParty}${role}. If this is wrong, say so in Special instructions.`;
+  })();
   const selectedLabel =
     playbooks.find((entry) => entry.playbook_id === playbookId)?.display_name ?? null;
   const preflightMismatchNote =
@@ -3938,6 +3975,7 @@ export default function ReviewSubmission(): React.ReactElement {
     metaParts,
     preflightReadsLike,
     preflightMismatchNote,
+    preflightReviewingAs,
     dispositionNote,
     playbooks,
     notesModeInternalAvailable,

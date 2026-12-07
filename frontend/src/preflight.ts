@@ -78,6 +78,44 @@ export interface PreflightResult {
    * anything. Advisory: nothing here gates the go button.
    */
   partyRecognised: boolean | null;
+  /**
+   * Issues #48 / #176: the counterparty the cheap pass read out of the
+   * document's first pages — the party that is not the reviewing
+   * organization — and its role in plain words. Both `null` when nothing was
+   * detected. UNTRUSTED text (document-derived, model-reported): rendered as
+   * a plain text node only, length-clamped here on top of the server's cap.
+   * Display, and the name the submission echoes back for the leakage scan;
+   * it is never an input to `match`.
+   */
+  counterpartyParty: string | null;
+  counterpartyRole: string | null;
+  /**
+   * `true` unless the server judged the reading confident. Strictly a
+   * boolean here: anything unexpected is a guess, because a binding that
+   * looks sure and was a coin flip is the one way this display fails.
+   */
+  counterpartyIsGuess: boolean;
+}
+
+// Mirror scripts/preflight_pass.py's COUNTERPARTY_*_MAX_CHARS — defense in
+// depth on top of the server's own caps.
+const COUNTERPARTY_NAME_MAX_CHARS = 120;
+const COUNTERPARTY_ROLE_MAX_CHARS = 80;
+
+function normalizeCounterpartyText(value: unknown, maxChars: number): string | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  // Single line, no control characters, capped. Control characters become
+  // spaces (then collapse with the rest of the whitespace) by code point, not
+  // by a regular expression over them.
+  let spaced = '';
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    spaced += code < 0x20 || code === 0x7f ? ' ' : ch;
+  }
+  const cleaned = spaced.replace(/\s+/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, maxChars) : null;
 }
 
 function normalizePaperSide(value: unknown): PreflightPaperSide {
@@ -125,6 +163,11 @@ function normalizeInjectionScan(value: unknown): PreflightInjectionScan | null {
 
 function parsePreflightResponse(body: Record<string, unknown>): PreflightResult {
   const classification = body.classification === 'ok' ? 'ok' : 'unavailable';
+  // A role without a party is meaningless, so it is dropped with it.
+  const counterpartyParty =
+    classification === 'ok'
+      ? normalizeCounterpartyText(body.counterparty_party, COUNTERPARTY_NAME_MAX_CHARS)
+      : null;
   return {
     wordCount: typeof body.word_count === 'number' ? body.word_count : 0,
     pageEstimate: typeof body.page_estimate === 'number' ? body.page_estimate : 0,
@@ -145,6 +188,11 @@ function parsePreflightResponse(body: Record<string, unknown>): PreflightResult 
     // is `null`, which renders nothing. Never coerced with `!!`: that
     // would turn "absent" into a claim that we looked and failed.
     partyRecognised: typeof body.party_recognised === 'boolean' ? body.party_recognised : null,
+    counterpartyParty,
+    counterpartyRole: counterpartyParty
+      ? normalizeCounterpartyText(body.counterparty_role, COUNTERPARTY_ROLE_MAX_CHARS)
+      : null,
+    counterpartyIsGuess: body.counterparty_is_guess !== false,
   };
 }
 

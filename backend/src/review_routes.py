@@ -523,6 +523,8 @@ async def post_review(
     toaster_guidance: str = Form(""),
     notes_mode: str = Form(""),
     markup_intensity: str = Form(""),
+    counterparty_name: str = Form(""),
+    counterparty_is_guess: str = Form(""),
     caller_row: dict[str, Any] = Depends(get_active_user_row),  # noqa: B008
     dynamodb_resource: Any = Depends(get_dynamodb_resource),  # noqa: B008
     s3_client: Any = Depends(get_s3_client),  # noqa: B008
@@ -540,6 +542,18 @@ async def post_review(
     with no change to this signature -- the SPA omits the field entirely
     when the reviewer leaves it blank, so the default above still stands
     for every such submission.
+
+    counterparty_name / counterparty_is_guess (issues #176 / #48, optional):
+    the counterparty the review's own preflight card showed the reviewer
+    ("Reviewing as ..."), echoed back by the SPA. Untrusted input -- cleaned
+    here (`preflight_pass.normalize_counterparty_name`), recorded on the row
+    and in the execution input, and used by the pipeline ONLY as the leakage
+    scan's current-counterparty name, and only where the document under
+    review itself carries it (`leakage_scan.counterparty_carried_by`), so a
+    forged value can never exempt more than the stand-in already does. Absent
+    is the ordinary case: the review then behaves exactly as before.
+    `counterparty_is_guess` is "false" only for a detection the preflight did
+    not mark as a guess; anything else is a guess.
 
     Order (per issue #84's Context: "multipart upload -> gauntlet ->
     submission record with idempotency ... bundle resolved at submission"):
@@ -664,6 +678,8 @@ async def post_review(
         original_filename=(file.filename or "")[:512],
         notes_mode=resolved_notes_mode,
         markup_intensity=resolved_markup_intensity,
+        counterparty_name=preflight_pass.normalize_counterparty_name(counterparty_name) or "",
+        counterparty_is_guess=counterparty_is_guess.strip().lower() != "false",
         # Issue #71. Skipped entirely on the duplicate/retry path:
         # `submit_review` ignores this argument there (the original row
         # already records the document that actually ran), so parsing
@@ -1219,6 +1235,26 @@ async def post_review_preflight(
     # catalog reads -- and `known_types` stays empty in that case, which is
     # what gates the model call below (no client, no excerpt, or no
     # installed type all reach it as "nothing to classify against").
+    # Issues #48 / #176: OUR own names (the deployment roster plus the
+    # playbook's `perspective.party`, the union the review itself binds to --
+    # the party signal below uses the same list). Resolved ONCE, before the
+    # model call, because the cheap classifier needs them to tell which party
+    # is the counterparty and the party signal needs them after it. Fail-soft
+    # as a whole: `None` means "could not be resolved", the same "nothing to
+    # say" the party signal has always degraded to.
+    our_entity_names: list[str] | None
+    try:
+        our_entity_names = list(entity_roster.resolve_entity_roster(dynamodb_resource))
+        our_entity_names.extend(_resolve_playbook_party(playbook_id, dynamodb_resource, s3_client))
+    except Exception:  # noqa: BLE001 -- advisory: never fail preflight over our names
+        logger.warning("PREFLIGHT: our entity names failed; preflight continues unaffected")
+        our_entity_names = None
+    counterparty: dict[str, Any] = {
+        "counterparty_party": None,
+        "counterparty_role": None,
+        "counterparty_is_guess": True,
+    }
+
     known_types: list[str] = []
     if preflight_model_client is not None and stats["excerpt"]:
         known_types = _preflight_agreement_vocabulary(registry_path, dynamodb_resource, s3_client)
@@ -1240,8 +1276,10 @@ async def post_review_preflight(
             raw_response = preflight_model_client.invoke(
                 model_id=model_id,
                 system_prompt=preflight_pass.PREFLIGHT_SYSTEM_PROMPT,
-                user_prompt=preflight_pass.render_preflight_user_prompt(stats["excerpt"]),
-                max_output_tokens=200,
+                user_prompt=preflight_pass.render_preflight_user_prompt(
+                    stats["excerpt"], our_entity_names or ()
+                ),
+                max_output_tokens=320,
                 output_schema=preflight_pass.build_preflight_output_schema(known_types),
             )
             parsed = json.loads(preflight_pass.extract_json_object(raw_response))
@@ -1250,6 +1288,12 @@ async def post_review_preflight(
             paper_side = sanitized["paper_side"]
             confidence = sanitized["confidence"]
             one_line_summary = sanitized["one_line_summary"]
+            # Issues #48 / #176: the counterparty reading. Display, plus the
+            # review's leakage-exemption input; it is NOT passed to
+            # `compute_match_verdict` below (REPORTED, never judged).
+            counterparty = preflight_pass.sanitize_counterparty(
+                parsed, stats["full_text"], our_entity_names or ()
+            )
             classification = "ok"
             usage = getattr(preflight_model_client, "last_usage", None)
             served_model_id = getattr(preflight_model_client, "last_served_model", None)
@@ -1291,8 +1335,8 @@ async def post_review_preflight(
     # compute is `null`, the same "nothing to say" the empty-roster case
     # produces, never a 500 on an advisory field.
     try:
-        our_entity_names = list(entity_roster.resolve_entity_roster(dynamodb_resource))
-        our_entity_names.extend(_resolve_playbook_party(playbook_id, dynamodb_resource, s3_client))
+        if our_entity_names is None:
+            raise ValueError("our entity names could not be resolved")
         party_recognised = compute_party_recognised(stats["full_text"], our_entity_names)
     except Exception:  # noqa: BLE001 -- advisory: never fail preflight over the party signal
         logger.warning("PREFLIGHT: party signal failed; preflight continues unaffected")
@@ -1311,6 +1355,10 @@ async def post_review_preflight(
         "match": match,
         "injection_scan": injection_scan,
         "party_recognised": party_recognised,
+        # Issues #48 / #176: who the review is against, in what role, and
+        # whether that is a guess. Null when nothing was detected; never an
+        # input to `match`.
+        **counterparty,
     }
     if served_model_id:
         # Issue #491 AC: "a route test pins the preflight model to the
@@ -2419,13 +2467,25 @@ async def post_review_cover_note(
         # carries was let through because the document under review carries
         # it (the counterparty's own name, on a repeat negotiation), so the
         # draft written from those texts may repeat it.
+        #
+        # Issues #176 / #48: the counterparty the review's preflight card
+        # showed, recorded on the row at submission, is this draft's
+        # current-counterparty name -- over the same scanned texts, so it
+        # exempts nothing those texts do not carry. A guess never narrows.
+        cover_note_texts = cover_note_pass.scanned_digest_texts(issues, item.get("summary"))
+        detected = item.get("counterparty_name")
+        carried_counterparty = leakage_scan.counterparty_carried_by(detected, cover_note_texts)
         leakage_corpus = leakage_scan.without_names_the_document_carries(
             leakage_corpus_resolver(item.get("playbook_id")),
-            cover_note_pass.scanned_digest_texts(issues, item.get("summary")),
+            cover_note_texts,
+            confident_counterparty_name=(
+                carried_counterparty if item.get("counterparty_is_guess") is False else None
+            ),
         )
         scan_result = leakage_scan.LeakageScanner(leakage_corpus).scan(
             draft,
             field_name="cover_note_draft",
+            current_counterparty_name=carried_counterparty,
             # Issue #521: the declared audience channel, read from the one
             # static field -> channel table rather than defaulted here, so
             # this call site cannot drift from the scope table in

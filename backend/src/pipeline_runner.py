@@ -1984,6 +1984,13 @@ def run_real_pipeline(
         # saved has no `instructions_text` key at all, and degrades to the
         # same "no standing instructions" default as an explicit empty string.
         instructions_text = payload.get("instructions_text") or ""
+        # Issues #176 / #48: the counterparty the preflight card showed the
+        # reviewer, carried through the submission. `run_review` hands it to
+        # the leakage scan only where the document carries it. Absent (no
+        # detection, an older payload) is the ordinary case and means exactly
+        # the behaviour before this existed.
+        detected_counterparty_name = payload.get("counterparty_name") or None
+        detected_counterparty_is_guess = payload.get("counterparty_is_guess") is not False
         # Issue #582 investigation (Defect 2): `run_review`'s `policy=` param
         # is deliberately NOT threaded here. This is not a missed wire -- it
         # was checked, end to end, and there is genuinely no review-policy
@@ -2035,6 +2042,8 @@ def run_real_pipeline(
                 bundle,
                 client,
                 review_id=review_id,
+                detected_counterparty_name=detected_counterparty_name,
+                detected_counterparty_is_guess=detected_counterparty_is_guess,
                 toaster_guidance=toaster_guidance,
                 notes_mode=notes_mode,
                 markup_intensity=markup_intensity,

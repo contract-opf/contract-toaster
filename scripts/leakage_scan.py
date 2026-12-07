@@ -293,11 +293,13 @@ one. A held name is matched in the form the prompt renders it: one held
 de-slugged (`hollis varga`) also blocks "Hollis-Varga" and `hollis_varga`
 (`_counterparty_name_match`). The current counterparty's own name is not
 blocked where the review's own text carries it: the #208 exemption drops a
-held name contained in `current_counterparty_name`, and, because no
-production caller supplies that name, `review_spine.run_review` also drops
-each held name the document under review itself carries
+held name contained in `current_counterparty_name`, which since #176 is the
+counterparty the review's preflight detected (only where the document carries
+it, `counterparty_carried_by`), and `review_spine.run_review` also drops each
+held name the document under review itself carries
 (`without_names_the_document_carries`) -- on a repeat negotiation that name
-is the counterparty's own. The cover-note route narrows its corpus the same
+is the counterparty's own. A confident detection narrows that to the one
+party; a guess never does. The cover-note route narrows its corpus the same
 way, over the delivered findings' scanned external texts and the verdict
 summary the draft is written from (`backend/src/review_routes.py`).
 
@@ -1750,8 +1752,40 @@ def _counterparty_name_match(text: str, names: list[str]) -> str | None:
     return None
 
 
+def counterparty_carried_by(name: Any, document_texts: list[Any]) -> str | None:
+    """`name` (stripped) when one of `document_texts` carries it, else None
+    (issues #176 / #48): the gate on a counterparty name the review's
+    preflight detected before it may exempt anything.
+
+    The detected name is a cheap-model reading of the document's first pages,
+    carried to the review in a form field a caller could write too, so it is
+    never trusted on its own. It exempts a held name only where the text
+    under review itself carries it, matched exactly as check 3 matches a name
+    (`_counterparty_name_match`), which makes the exemption at most the
+    stand-in `without_names_the_document_carries` already gave. A name the
+    texts do not carry, a non-string and a blank all give None."""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    stripped = name.strip()
+    for text in document_texts:
+        if isinstance(text, str) and text and _counterparty_name_match(text, [stripped]):
+            return stripped
+    return None
+
+
+def _same_party(key_a: str, key_b: str) -> bool:
+    """Two `_slug_key`s name one party when either is contained, as a whole
+    token run, in the other ("epsilon systems" and "epsilon systems inc")."""
+    return bool(key_a and key_b) and (
+        _contains_token(key_a, key_b) or _contains_token(key_b, key_a)
+    )
+
+
 def without_names_the_document_carries(
-    corpus: ConfidentialCorpus, document_texts: list[Any]
+    corpus: ConfidentialCorpus,
+    document_texts: list[Any],
+    *,
+    confident_counterparty_name: str | None = None,
 ) -> ConfidentialCorpus:
     """`corpus` without the `counterparty_names` the given texts carry
     (issue #174): on a review, the document under review's own paragraphs;
@@ -1763,19 +1797,33 @@ def without_names_the_document_carries(
     read from a precedent recital, and when the document under review is
     from that same party, a summary that names the party it reviews must not
     end in ERROR. The #208 exemption (`current_counterparty_name`) covers
-    the same case only when a caller supplies the name, which no production
-    caller does.
+    the same case when a caller supplies the name; since #176 the review's
+    preflight detection supplies it, but only as a GUESS the reviewer has
+    not confirmed unless it is confident (below).
 
-    It is not only the counterparty's own name it drops. Nothing here can
-    tell which role a name plays in the document, so a past counterparty the
-    document under review names in any other role (an affiliate, a
-    guarantor, a prior agreement it recites) is dropped too, and an external
-    field may then name that party -- including as a past deal ("As Delta
-    Ventures signed before ..."), which discloses the past deal to this
-    counterparty. That residual is fail-open and deliberate: a check that
-    blocked the name the document under review itself uses would end every
-    repeat negotiation that names its own counterparty in ERROR
-    (docs/threat-model.md, "Past counterparties' names").
+    It is not only the counterparty's own name it drops. With no confident
+    detection, nothing here can tell which role a name plays in the
+    document, so a past counterparty the document under review names in any
+    other role (an affiliate, a guarantor, a prior agreement it recites) is
+    dropped too, and an external field may then name that party -- including
+    as a past deal ("As Delta Ventures signed before ..."), which discloses
+    the past deal to this counterparty. That residual is fail-open and
+    deliberate: a check that blocked the name the document under review
+    itself uses would end every repeat negotiation that names its own
+    counterparty in ERROR (docs/threat-model.md, "Past counterparties'
+    names").
+
+    `confident_counterparty_name` (#176) narrows that, and only that. When it
+    is given and the texts carry it (`counterparty_carried_by`), a held name
+    is dropped only if BOTH the texts carry it AND it is the same party as
+    that name (`_same_party`): the result is always a subset of what the
+    role-blind rule drops, never more, so a wrong or forged name can only
+    make the scan stricter. A name that is not carried by the texts, or no
+    name, leaves the role-blind rule exactly as it was. The caller passes it
+    only for a detection the preflight did not mark as a guess; a guess is
+    not allowed to narrow, because a misread would turn an ordinary repeat
+    negotiation into an ERROR and the reviewer's override (the per-review
+    instructions) cannot reach this check.
 
     Matched exactly as check 3 matches (`_counterparty_name_match`), one
     text at a time. Every other list is unchanged, and a corpus with no
@@ -1784,8 +1832,15 @@ def without_names_the_document_carries(
     if not names:
         return corpus
     texts = [text for text in document_texts if isinstance(text, str) and text]
+    confident = counterparty_carried_by(confident_counterparty_name, texts)
+    confident_key = _slug_key(confident) if confident else ""
     kept = [
-        name for name in names if not any(_counterparty_name_match(text, [name]) for text in texts)
+        name
+        for name in names
+        if not (
+            any(_counterparty_name_match(text, [name]) for text in texts)
+            and (not confident_key or _same_party(confident_key, _slug_key(name)))
+        )
     ]
     if len(kept) == len(names):
         return corpus

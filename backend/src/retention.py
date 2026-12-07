@@ -1049,7 +1049,8 @@ def run_purge_sweep_now(
             UpdateExpression=(
                 "SET purged_at = :now REMOVE summary, original_filename, "
                 "normalization_notes, attorney_disposition_note, "
-                "cover_note_draft, toaster_guidance"
+                "cover_note_draft, toaster_guidance, "
+                "counterparty_name, counterparty_is_guess"
             ),
             ExpressionAttributeValues={":now": purged_at},
         )
