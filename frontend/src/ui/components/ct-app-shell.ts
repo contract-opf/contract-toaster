@@ -57,6 +57,10 @@ export class CtAppShell extends LitElement {
     }
     const brand = document.createElement('span');
     brand.className = 'ct-app-shell__brand';
+    // The nameplate is the page's title: expose it as the level-1 heading
+    // (axe `page-has-heading-one`) without changing how it looks.
+    brand.setAttribute('role', 'heading');
+    brand.setAttribute('aria-level', '1');
     brand.textContent = this._brand;
     this.insertBefore(brand, this.firstChild);
     this._brandEl = brand;

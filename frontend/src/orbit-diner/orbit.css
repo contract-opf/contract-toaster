@@ -971,6 +971,20 @@
 .od-pad-shell:focus-within {
   transform: none;
 }
+/* The pad-focus response (motion.ts): an opacity pulse of this sheet. Resting
+   state is invisible and inert; it takes no pointer events. */
+.od-pad-shell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: #fff;
+  opacity: 0;
+  pointer-events: none;
+}
+.od-plain .od-pad-shell::after {
+  display: none;
+}
 .od-pad-shell > .od-material {
   position: absolute;
   inset: 0;

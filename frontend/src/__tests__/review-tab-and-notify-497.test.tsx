@@ -245,12 +245,10 @@ describe('issue #497 — wired into the real ReviewSubmission panel', () => {
     // name carries the full sentence, because the key's face is a two-line
     // label.
     const toggle = screen.getByTestId('notify-toggle');
-    expect(toggle).toHaveAccessibleName(/browser completion alerts off/i);
+    expect(toggle).toHaveAccessibleName(/browser alerts off/i);
     fireEvent.click(toggle);
     await waitFor(() =>
-      expect(screen.getByTestId('notify-toggle')).toHaveAccessibleName(
-        /browser completion alerts on/i,
-      ),
+      expect(screen.getByTestId('notify-toggle')).toHaveAccessibleName(/browser alerts on/i),
     );
   });
 

@@ -14,7 +14,8 @@
  * `role="progressbar"` with NO `aria-valuenow` signals an indeterminate
  * progressbar per the ARIA APG; `aria-valuetext` carries the caption when
  * one is set, so a screen reader announces the phase ("Reviewing your
- * document…") instead of a bare, silent bar.
+ * document…") instead of a bare, silent bar. `aria-label` is the caption too,
+ * or "Loading" when there is none, so the bar always has a name.
  *
  * The shimmer sweep is a real CSS `animation`, so it is already covered by
  * base.css's global `prefers-reduced-motion: reduce` guard (§3.2/§4.4) —
@@ -80,6 +81,10 @@ export class CtProgress extends LitElement {
     } else {
       this.removeAttribute('aria-valuetext');
     }
+    // A progressbar needs an accessible name (axe `aria-progressbar-name`,
+    // WCAG 4.1.2). The caption is the name when there is one; a bar with no
+    // caption still gets a plain one rather than being announced as nothing.
+    this.setAttribute('aria-label', this._label || 'Loading');
   }
 
   // No render() override — see module docstring.

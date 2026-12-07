@@ -13,6 +13,14 @@ ct-table {
   margin: var(--ct-space-2) 0;
 }
 
+/* Focusable only while it scrolls (ct-table.ts). Transparent outline, not
+   `outline: none`, so forced-colors repaints it (tokens.css, issue #438). */
+ct-table:focus-visible {
+  outline: var(--ct-focus-outline);
+  outline-offset: var(--ct-focus-outline-offset);
+  box-shadow: var(--ct-focus-ring);
+}
+
 ct-table table {
   width: 100%;
   border-collapse: collapse;
