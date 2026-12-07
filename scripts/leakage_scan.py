@@ -389,6 +389,7 @@ Usage:
 from __future__ import annotations
 
 import dataclasses
+import logging
 import re
 import sys
 import unicodedata
@@ -406,6 +407,8 @@ import deal_aliases  # noqa: E402
 import model_output_schema  # noqa: E402
 import opf_prompt  # noqa: E402
 import review_knowledge  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Detection categories (stable strings -- used in audit rows and by callers
@@ -1828,6 +1831,92 @@ def _without_public_vocabulary(grams: list[str], vocabulary: set[str]) -> list[s
     return kept
 
 
+@dataclass(frozen=True)
+class UnguardedShortRule:
+    """A playbook rule whose whole guarded text is shorter than the minimum
+    gram length (issue #44), so it is NOT in the leakage corpus.
+
+    Carries only where the rule lives (`locator`: a rule id or a document
+    path), which corpus list it would have joined (`check`: `"playbook"` for
+    check 2, `"standard_clause"` for check 2b) and how long it is. Never the
+    text -- this reaches the admin's upload response and the logs.
+    """
+
+    locator: str
+    check: str
+    length: int
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"rule": self.locator, "check": self.check, "length": self.length}
+
+
+def _is_short_gram(gram: str) -> bool:
+    """True when `gram` is under the minimum guarded length. The one source
+    of truth is `_MIN_PRECEDENT_SPAN_CHARS` (check 4's own minimum, measured
+    the same way: the stripped raw text)."""
+    return len(gram.strip()) < _MIN_PRECEDENT_SPAN_CHARS
+
+
+def _opf_short_gram_locators(
+    opf_doc: dict[str, Any], overrides: dict[str, Any] | None
+) -> dict[str, str]:
+    """`_normalize`d gram text -> where it lives, for the sources that carry
+    an id or a stable path. First writer wins. Anything not listed here is
+    reported under a coarse label by the caller."""
+    locators: dict[str, str] = {}
+
+    def _add(text: Any, locator: str) -> None:
+        if isinstance(text, str) and text.strip():
+            locators.setdefault(_normalize(text), locator)
+
+    posture_prose, _source = review_knowledge._posture_prose(opf_doc, overrides)
+    _add(posture_prose, "posture.system_prompt")
+    for index, invariant in enumerate(opf_prompt.resolve_floor_invariants(opf_doc, overrides)):
+        if not isinstance(invariant, dict):
+            continue
+        ident = invariant.get("id")
+        base = f"floor.invariants[{ident if isinstance(ident, str) and ident else index}]"
+        _add(invariant.get("statement"), f"{base}.statement")
+        _add(invariant.get("rationale"), f"{base}.rationale")
+    manifest_statements, manifest_fallbacks = _opf_manifest_texts(opf_doc)
+    for text in manifest_statements:
+        _add(text, "manifest.rules.statement")
+    for text in manifest_fallbacks:
+        _add(text, "manifest.rules.fallback_language")
+    for text in _opf_standard_texts(opf_doc):
+        _add(text, "digest.clauses.our_standard")
+    for text in _opf_digest_precedent_texts(opf_doc):
+        _add(text, "digest.clauses.precedent_text")
+    for text in _opf_evidence_precedent_texts(opf_doc):
+        _add(text, "evidence.precedent.text")
+    return locators
+
+
+def _unguarded_short_rules(
+    grams: list[str],
+    *,
+    check: str,
+    vocabulary: set[str],
+    locators: dict[str, str],
+    seen: set[tuple[str, str]],
+) -> list[UnguardedShortRule]:
+    """The short grams of one corpus list, as reportable rules. A gram that
+    is only the document's own public clause vocabulary (#616) is a label,
+    not a rule, and is not reported; the rest, including a one-word gram the
+    #616 rule also drops, is a rule the admin should know is unguarded."""
+    out: list[UnguardedShortRule] = []
+    for gram in grams:
+        norm = _normalize(gram or "")
+        if not norm or norm in vocabulary or not _is_short_gram(gram):
+            continue
+        locator = locators.get(norm, "opf.document-text")
+        if (locator, check) in seen:
+            continue
+        seen.add((locator, check))
+        out.append(UnguardedShortRule(locator=locator, check=check, length=len(gram.strip())))
+    return out
+
+
 @dataclass
 class ConfidentialCorpus:
     """The known-confidential token corpus the deterministic scanner checks
@@ -1848,6 +1937,10 @@ class ConfidentialCorpus:
     internal_precedent_ids: list[str] = field(default_factory=list)
     counterparty_names: list[str] = field(default_factory=list)
     precedent_verbatim_spans: list[str] = field(default_factory=list)
+    # Issue #44: rules left OUT of `playbook_ngrams` / `standard_clause_ngrams`
+    # because their whole text is under the minimum gram length. Reported to
+    # the admin (never the text); empty on the v1 path, which has no minimum.
+    unguarded_short_rules: list[UnguardedShortRule] = field(default_factory=list)
 
     @classmethod
     def from_playbook(
@@ -2223,6 +2316,42 @@ class ConfidentialCorpus:
         blocked_standard_clause_ngrams = _without_public_vocabulary(
             standard_clause_ngrams, vocabulary
         )
+        # Issue #44 (owner decision 2026-12-07): a rule whose whole guarded
+        # text is under the check-4 minimum LOADS and is used as usual, but is
+        # not a forbidden phrase. "net 30" is ordinary contract language; as a
+        # gram it would fail nearly every review as `leakage_detected` (the
+        # #616 opaque-failure class), while its appearing in output reveals
+        # almost nothing. Dropped from the corpus, never blocked, and reported
+        # so the admin sees which rules are unguarded. Applied after the #616
+        # filter on the same lists; longer wording is untouched. The check-1
+        # exemption above keeps the UNFILTERED lists, as for #616.
+        short_locators = _opf_short_gram_locators(opf_doc, overrides)
+        seen_short: set[tuple[str, str]] = set()
+        unguarded = _unguarded_short_rules(
+            playbook_ngrams,
+            check="playbook",
+            vocabulary=vocabulary,
+            locators=short_locators,
+            seen=seen_short,
+        ) + _unguarded_short_rules(
+            standard_clause_ngrams,
+            check="standard_clause",
+            vocabulary=vocabulary,
+            locators=short_locators,
+            seen=seen_short,
+        )
+        blocked_playbook_ngrams = [g for g in blocked_playbook_ngrams if not _is_short_gram(g)]
+        blocked_standard_clause_ngrams = [
+            g for g in blocked_standard_clause_ngrams if not _is_short_gram(g)
+        ]
+        if unguarded:
+            # Counts and rule ids/paths only -- never the rule's text.
+            logger.info(
+                "leakage corpus: %d short playbook rule(s) unguarded (under %d chars): %s",
+                len(unguarded),
+                _MIN_PRECEDENT_SPAN_CHARS,
+                ", ".join(sorted(rule.locator for rule in unguarded)),
+            )
 
         return cls(
             system_prompt_ngrams=_resolve_system_prompt_ngrams(
@@ -2250,7 +2379,18 @@ class ConfidentialCorpus:
                 dict.fromkeys([*(counterparty_names or []), *_opf_past_counterparty_names(opf_doc)])
             ),
             precedent_verbatim_spans=verbatim_spans,
+            unguarded_short_rules=unguarded,
         )
+
+
+def unguarded_short_rules(
+    opf_doc: dict[str, Any], overrides: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """The short playbook rules `from_opf_document` leaves out of the corpus
+    (issue #44), as JSON-safe dicts of `rule` (id/path), `check`, `length`.
+    The upload routes surface this to the admin as a warning."""
+    corpus = ConfidentialCorpus.from_opf_document(opf_doc, overrides=overrides)
+    return [rule.as_dict() for rule in corpus.unguarded_short_rules]
 
 
 @dataclass

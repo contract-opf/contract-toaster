@@ -261,6 +261,10 @@ class TestDerivedSectionsAreCoveredByDerivation(unittest.TestCase):
                 or text in joined_standards
                 # public clause vocabulary / a sub-minimum gram (#616)
                 or not leakage_scan._without_public_vocabulary([text], vocabulary)
+                # a rule under the minimum gram length loads but is not a
+                # forbidden phrase, by the owner's decision on #44; it is
+                # reported in `corpus.unguarded_short_rules` instead
+                or leakage_scan._is_short_gram(text)
             )
             self.assertTrue(covered, f"{pointer} is in neither the corpus nor the allowlist")
         return len(texts)

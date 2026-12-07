@@ -279,6 +279,30 @@ export type PlaybookVersionStatus = 'draft' | 'active' | 'retired';
 const LEGACY_V1_NOTICE =
   'This is a legacy v1 playbook: it is recorded, but reviews run it only if it is byte-for-byte the playbook file shipped with this deployment, and are refused otherwise. Author changes in OPF 0.6.';
 
+// Issue #44: a playbook rule whose whole guarded text is under the leakage
+// gate's minimum gram length loads and is used as usual, but it is not a
+// forbidden phrase (a phrase like "net 30" would otherwise fail nearly every
+// review). The upload routes list those rules by id/path in
+// `unguarded_short_rules`; this reads that list. Only identifiers that look
+// like identifiers are shown, and the copy is this file's own: the rule's text
+// is never sent, so there is none to render.
+const UNGUARDED_ID_PATTERN = /^[A-Za-z0-9_.\-[\]:]{1,120}$/;
+
+function unguardedShortRulesNotice(body: unknown): string | null {
+  if (typeof body !== 'object' || body === null) return null;
+  const rules = (body as { unguarded_short_rules?: unknown }).unguarded_short_rules;
+  if (!Array.isArray(rules)) return null;
+  const ids: string[] = [];
+  for (const rule of rules) {
+    const id = typeof rule === 'object' && rule !== null ? (rule as { rule?: unknown }).rule : null;
+    if (typeof id === 'string' && UNGUARDED_ID_PATTERN.test(id) && !ids.includes(id)) {
+      ids.push(id);
+    }
+  }
+  if (ids.length === 0) return null;
+  return `Short rules are not guarded against leakage: ${ids.join(', ')}. Each is under 40 characters, so the playbook loads and reviews use it as usual, but the review does not block output that contains its wording. Longer rules stay guarded.`;
+}
+
 export interface PlaybookVersionRow {
   playbook_id: string;
   version: string;
@@ -454,6 +478,7 @@ export default function AdminPlaybooks(): React.ReactElement | null {
   const [uploadNotes, setUploadNotes] = useState('');
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadResult, setUploadResult] = useState<string | null>(null);
+  const [uploadUnguarded, setUploadUnguarded] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   // Bumped after a successful upload to remount ct-file-drop, which owns its
   // own selected-file pill — clearing our state alone would leave the last
@@ -489,6 +514,7 @@ export default function AdminPlaybooks(): React.ReactElement | null {
   const [createNotes, setCreateNotes] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
   const [createResult, setCreateResult] = useState<string | null>(null);
+  const [createUnguarded, setCreateUnguarded] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [createFileDropNonce, setCreateFileDropNonce] = useState(0);
 
@@ -915,6 +941,7 @@ export default function AdminPlaybooks(): React.ReactElement | null {
       event.preventDefault();
       setUploadError(null);
       setUploadResult(null);
+      setUploadUnguarded(null);
 
       const targetId = uploadPlaybookId.trim();
       const version = uploadVersion.trim();
@@ -965,8 +992,10 @@ export default function AdminPlaybooks(): React.ReactElement | null {
         // registry's file). Only the PRESENCE of the field is read; the copy
         // shown is this file's own constant, never server text.
         let isLegacyV1 = false;
+        let unguardedNotice: string | null = null;
         try {
           const uploaded: unknown = await response.json();
+          unguardedNotice = unguardedShortRulesNotice(uploaded);
           isLegacyV1 =
             typeof uploaded === 'object' &&
             uploaded !== null &&
@@ -1003,6 +1032,7 @@ export default function AdminPlaybooks(): React.ReactElement | null {
             ? `Uploaded. ${LEGACY_V1_NOTICE}`
             : 'Uploaded. It is a draft until you activate it — nothing about the live review flow has changed yet.',
         );
+        setUploadUnguarded(unguardedNotice);
         setUploadVersion('');
         setUploadNotes('');
         setUploadFile(null);
@@ -1082,6 +1112,7 @@ export default function AdminPlaybooks(): React.ReactElement | null {
       event.preventDefault();
       setCreateError(null);
       setCreateResult(null);
+      setCreateUnguarded(null);
 
       if (!createFile) {
         setCreateError('Choose the OPF file this new playbook is compiled from.');
@@ -1124,7 +1155,8 @@ export default function AdminPlaybooks(): React.ReactElement | null {
             "We couldn't upload that playbook. Please try again.",
           );
         }
-        const created = (await response.json()) as { playbook_id: string; version: string };
+        const createdBody: unknown = await response.json();
+        const created = createdBody as { playbook_id: string; version: string };
 
         // Same "note is a second, deliberate call" pattern as submitUpload:
         // the create route records no note of its own.
@@ -1150,6 +1182,7 @@ export default function AdminPlaybooks(): React.ReactElement | null {
         setCreateResult(
           `Uploaded "${created.playbook_id}". It is a draft until you approve and activate it — nothing about the live review flow has changed yet.`,
         );
+        setCreateUnguarded(unguardedShortRulesNotice(createdBody));
         setCreateVersion(null);
         setCreateNotes('');
         setCreateFile(null);
@@ -2062,6 +2095,11 @@ export default function AdminPlaybooks(): React.ReactElement | null {
                 {createResult}
               </CtBanner>
             )}
+            {createUnguarded && (
+              <CtBanner variant="warn" data-testid="admin-playbooks-create-unguarded">
+                {createUnguarded}
+              </CtBanner>
+            )}
 
             {/* The file comes FIRST now (issue #597): the version identifier
                 below is read out of it, so asking for it first and showing
@@ -2154,6 +2192,11 @@ export default function AdminPlaybooks(): React.ReactElement | null {
             {uploadResult && (
               <CtBanner variant="ok" data-testid="admin-playbooks-upload-success">
                 {uploadResult}
+              </CtBanner>
+            )}
+            {uploadUnguarded && (
+              <CtBanner variant="warn" data-testid="admin-playbooks-upload-unguarded">
+                {uploadUnguarded}
               </CtBanner>
             )}
 

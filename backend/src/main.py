@@ -1901,6 +1901,8 @@ async def post_admin_playbook_create(
             "uploaded_at": (
                 int(result["uploaded_at"]) if result.get("uploaded_at") is not None else None
             ),
+            # Issue #44: short rules the leakage gate does not guard.
+            "unguarded_short_rules": validated.unguarded_short_rules,
         }
     )
 
@@ -2217,6 +2219,10 @@ async def post_admin_playbook_version_upload(
             int(result["uploaded_at"]) if result.get("uploaded_at") is not None else None
         ),
     }
+    # Issue #44: playbook rules shorter than the leakage corpus's minimum gram
+    # length load and are used as usual, but are not forbidden phrases; the
+    # admin sees which (rule id/path and length, never the text).
+    response["unguarded_short_rules"] = validated.unguarded_short_rules
     if result.get("artifact_kind") == "v1":
         # QA 2026-10-31 item 13: a v1 document is recorded and hashed but never
         # executed; reviews use the registry's file on disk.
