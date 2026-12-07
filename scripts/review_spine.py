@@ -1600,6 +1600,20 @@ def run_review(
         reconciled, hard_ledger_record = hard_ledger.enforce(reconciled, evaluated, block_map)
         ledger_standards = hard_ledger.standard_texts(evaluated)
 
+    # Issue #238: an override's SUPERSEDED first-reviewer version (the text the
+    # critic replaced, which the review does not deliver) that the leakage scan
+    # blocks is withheld from that override record rather than failing the
+    # whole review. Before stage 5, so the gate below, the internal footnotes
+    # and the persisted `critic_delta` all see the withheld record. Every
+    # other field, including each override's `critic_value` and `reason`, is
+    # still judged by the all-or-nothing gate in stage 5.
+    reconciled = leakage_scan.withhold_leaking_superseded_values(
+        reconciled,
+        corpus,
+        review_id=review_id,
+        current_counterparty_name=current_counterparty_name,
+    )
+
     # Stage 5: leakage-gated redline generation (issue #26/#83). `redline_docx_bytes`
     # (computed at stage 1 above) is the original upload when there was
     # nothing to accept, or the materialized accept-all bytes (issue #563:

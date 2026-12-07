@@ -1315,13 +1315,26 @@ as its response keys — the rename is a storage-layer fact, not an API one. See
 | `critic_delta.contested_replacements[].section_ref`, `critic_delta.rationale_objections[].section_ref`, `critic_delta.added_issues[].section_ref` / `.section_title` | Admin view; reviewer detail view; internal `.docx` footnotes in the `internal`/`both` notes modes, where each note names its section (#132) | Yes (locators — see below) | `external` |
 | `critic_delta.added_issues[]` | Admin view; reviewer detail view; internal `.docx` footnotes in the `internal`/`both` notes modes (#132) | Yes (each scanned as a primary issue) | `external` (per field, as above) |
 | `critic_delta.dispositions[].reason` | The analysis artifact and `get_review_detail`'s `critic_delta` (#138); rendered only through the `overrides[].reason` a computed override copies it into, scanned as that field | Yes | `internal` (owner decision 2026-12-02, issue #24) |
-| `critic_delta.overrides[].reason`, and a critic-stated override's `.primary_value` / `.critic_value` | The analysis artifact and `get_review_detail`'s `critic_delta` (#138); internal `.docx` footnotes in the `internal`/`both` notes modes (#140) | Yes (the two values are replacement-text class when the entry's `field` is `replacement_text`) | `external` |
-| A computed override's `.primary_value` / `.critic_value` / `.primary_edits` / `.critic_edits` (rendered edit records) | The analysis artifact and `get_review_detail`'s `critic_delta` (#138); their `+` lines in internal `.docx` footnotes in the `internal`/`both` notes modes (#140) | Yes — every line except a `- removed text` line, the `+ ` prefix stripped (replacement-text class, like the insert segment each restates) | `external` |
+| `critic_delta.overrides[].reason`, and a critic-stated override's `.primary_value` / `.critic_value` | The analysis artifact and `get_review_detail`'s `critic_delta` (#138); internal `.docx` footnotes in the `internal`/`both` notes modes (#140) | Yes (the two values are replacement-text class when the entry's `field` is `replacement_text`). A hit in `.primary_value` withholds it rather than failing the review (#238, see below) | `external` |
+| A computed override's `.primary_value` / `.critic_value` / `.primary_edits` / `.critic_edits` (rendered edit records) | The analysis artifact and `get_review_detail`'s `critic_delta` (#138); their `+` lines in internal `.docx` footnotes in the `internal`/`both` notes modes (#140) | Yes — every line except a `- removed text` line, the `+ ` prefix stripped (replacement-text class, like the insert segment each restates). A hit in `.primary_value` / `.primary_edits` withholds them rather than failing the review (#238, see below) | `external` |
 | A computed override's `.primary_issue` / `.critic_issue` | The analysis artifact and `get_review_detail`'s `critic_delta` (#138); an `added` entry's `critic_issue` rationales in internal `.docx` footnotes (#140) | Yes (each scanned as a primary issue) | `external` (per field, as above) |
 | `critic_delta.overrides[].section_ref` (stamped by the reconciler) | The analysis artifact and `get_review_detail`'s `critic_delta`; internal `.docx` footnotes in the `internal`/`both` notes modes, where each note names its section (#140) | Yes (a locator — see below) | `external` |
 | `cover_note_draft` | The cover-note card in the finished review's panel / History expanded row; copied into the reviewer's own email client and sent to the counterparty | Yes | `external` |
 | `internal_precedent_citation` | Retained only in confidential audit storage; never rendered in UI. On an OPF review each citation is first checked against the refs the digest showed the model (`scripts/precedent_citations.py`): one that does not resolve is set to null before storage | n/a (stripped) | n/a |
 | `precedent_citation_status`, `precedent_basis` (added by the toaster, not the model) | The analysis artifact and `get_review_detail`'s `issues` (OPF reviews); rendered per finding as escaped text (`Precedent: <basis>`, or an honest "could not be verified" for `unresolved_stripped`, nothing for `none`/absent) in the Review console's result detail and the History expanded row (#196). `status` is `resolved`, `unresolved_stripped` or `none`; `basis` lists the resolved refs as opaque `alias@version §clause_path` strings, never a deal id, name or precedent text | n/a (not model prose) | n/a |
+
+**The first reviewer's superseded version is withheld, not fatal (issue #238).** An override's
+`primary_value`, and a computed entry's `primary_edits` and `primary_issue`, hold the version the
+critic replaced, which the review does not deliver. Before the gate runs,
+`leakage_scan.withhold_leaking_superseded_values` scans them on the rows above. On a hit it empties
+them on that entry (a computed entry's `primary_issue` is removed) and sets
+`primary_withheld: {field_name, category, rule_id}`. These are the same non-substantive facts a
+blocked review reports, never the text. The internal footnote then reads "Reviewer proposed:
+withheld …" (`redline_generate.WITHHELD_REVIEWER_VERSION_NOTE`), and the review continues. This is
+the one place the gate withholds instead of failing the whole review. It never applies to a field the
+review delivers or to the critic's side of an override (`critic_value`, `critic_edits`,
+`critic_issue`, `reason`, `section_ref`), which still fail the review closed, and the channels and
+rulesets are unchanged.
 
 The `critic_delta` rows are enumerated field by field rather than summarised as one line, because
 the summary is what hid issue #517: the table said "`critic_delta` rationale / contested

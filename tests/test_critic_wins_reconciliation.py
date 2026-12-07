@@ -946,9 +946,30 @@ def test_a_planted_audit_record_gram_never_reaches_the_analysis_artifact(
             _response(sec8, [_replace_sec8(block_id, TEXT_B)], critic_delta=_revise()),
         ),
     ]
+    # Issue #238: the last two cases leak only in the FIRST reviewer's
+    # superseded version (a dropped primary issue, a primary insert the critic
+    # replaced), which the review does not deliver. That version is withheld
+    # from the override record and the review completes; [10g] still holds.
+    # The first two leak in the critic's own text and still fail the review.
+    superseded_only = {
+        "a dropped primary issue's rationale",
+        "a primary insert the critic replaced",
+    }
     for label, primary, critic in cases:
         result = _run(docx_bytes, primary, [critic])
-        if result.get("status") != "ERROR" or result.get("reason") != "leakage_detected":
+        if label in superseded_only:
+            withheld = [
+                entry
+                for entry in (result.get("critic_delta") or {}).get("overrides") or []
+                if entry.get(ls.OVERRIDE_WITHHELD_KEY)
+            ]
+            if result.get("status") != "OK" or len(withheld) != 1:
+                failures.append(
+                    f"[10f] a playbook gram only in {label} must be withheld from the override "
+                    f"record and the review delivered; got status={result.get('status')!r} "
+                    f"reason={result.get('reason')!r} withheld={len(withheld)}"
+                )
+        elif result.get("status") != "ERROR" or result.get("reason") != "leakage_detected":
             failures.append(
                 f"[10f] a playbook gram in {label} must fail the review as leakage_detected; got "
                 f"status={result.get('status')!r} reason={result.get('reason')!r}"

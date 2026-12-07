@@ -1617,6 +1617,14 @@ def _quoted_value(value: Any) -> str:
     return f"“{text}”" if text else "nothing."
 
 
+#: What an internal note says in place of the reviewer's version when the
+#: leakage scan withheld it from the override record (issue #238). Fixed
+#: text: it names no field, category or rule, and quotes nothing.
+WITHHELD_REVIEWER_VERSION_NOTE = (
+    "withheld: it repeated confidential material, so it is not reproduced here."
+)
+
+
 def _critic_delta_internal_notes(critic_delta: Any) -> list[dict[str, Any]]:
     """Every critic override in `critic_delta.overrides`, explained in full,
     as `{"section_ref", "text"}` entries -- the fulsome half of the owner's
@@ -1716,6 +1724,11 @@ def _critic_delta_internal_notes(critic_delta: Any) -> list[dict[str, Any]]:
                 what = f"the {_OVERRIDE_FIELD_WORDS.get(entry.get('field'), 'issue')}"
                 proposed = _quoted_value(entry.get("primary_value"))
                 replaced_with = _quoted_value(entry.get("critic_value"))
+            # Issue #238: the reviewer's version was withheld by the leakage
+            # scan (`leakage_scan.withhold_leaking_superseded_values`); say so
+            # rather than describe the emptied value as "nothing".
+            if entry.get(leakage_scan.OVERRIDE_WITHHELD_KEY):
+                proposed = WITHHELD_REVIEWER_VERSION_NOTE
             text = (
                 f"Critic override on {what} for {where}. Reviewer proposed: {proposed} "
                 f"Critic replaced with: {replaced_with}"

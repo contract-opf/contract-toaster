@@ -101,6 +101,15 @@ right. All three are SCANNED, not skipped: the never-acceptable set
 only the permissive column differs. Every other field in `_FIELD_CHANNELS`
 is `external`.
 
+**The first reviewer's superseded version is withheld, not fatal (issue
+#238).** `withhold_leaking_superseded_values` scans an override's
+`primary_value` / `primary_edits` / `primary_issue` (the version the critic
+replaced, which the review does not deliver) on exactly the channel and
+ruleset above, and on a hit empties them on that entry instead of failing
+the whole review. `run_leakage_gate` itself is unchanged and still fails
+closed on every field, so a caller that skips the withholding step blocks as
+before.
+
 `external_rationale_for_footnote` in particular stays external-bound in
 every notes mode: it is dropped verbatim into the delivered `.docx`
 footnote, and a `<w:footnoteReference>` emitted inside `<w:ins>` is
@@ -2948,30 +2957,13 @@ def _scan_critic_delta_audit_record(
         )
         if outcome is not None:
             return outcome
-        computed = entry.get("source") == OVERRIDE_SOURCE_COMPUTED
         for value_key in ("primary_value", "critic_value", "primary_edits", "critic_edits"):
-            field_name = f"critic_delta.overrides.{value_key}"
-            if computed:
-                outcome = _scan_rendered_edit_record(
-                    entry.get(value_key), scanner, field_name, current_counterparty_name
-                )
-            else:
-                outcome = _scan_text_field(
-                    entry.get(value_key),
-                    scanner,
-                    field_name,
-                    current_counterparty_name,
-                    is_replacement_text=entry.get("field") == "replacement_text",
-                )
+            outcome = _scan_override_value(entry, value_key, scanner, current_counterparty_name)
             if outcome is not None:
                 return outcome
         for issue_key in ("primary_issue", "critic_issue"):
-            issue = entry.get(issue_key)
-            if not isinstance(issue, dict):
-                continue
-            outcome = _scan_issue_fields(issue, scanner, current_counterparty_name)
+            outcome = _scan_override_value(entry, issue_key, scanner, current_counterparty_name)
             if outcome is not None:
-                outcome.field_name = f"critic_delta.overrides.{issue_key}.{outcome.field_name}"
                 return outcome
 
     for entry in critic_delta.get("overrides") or []:
@@ -2987,6 +2979,153 @@ def _scan_critic_delta_audit_record(
             return outcome
 
     return None
+
+
+def _scan_override_value(
+    entry: dict[str, Any],
+    key: str,
+    scanner: LeakageScanner,
+    current_counterparty_name: str | None,
+) -> ScanOutcome | None:
+    """One value of an `overrides[]` entry, scanned the way
+    `_scan_critic_delta_audit_record` documents: a computed entry's
+    `*_value` / `*_edits` as a rendered edit record, a critic-stated entry's
+    as text (replacement-text class when its `field` is `replacement_text`),
+    and `primary_issue` / `critic_issue` as an issue."""
+    value = entry.get(key)
+    if key in ("primary_issue", "critic_issue"):
+        if not isinstance(value, dict):
+            return None
+        outcome = _scan_issue_fields(value, scanner, current_counterparty_name)
+        if outcome is not None:
+            outcome.field_name = f"critic_delta.overrides.{key}.{outcome.field_name}"
+        return outcome
+    field_name = f"critic_delta.overrides.{key}"
+    if entry.get("source") == OVERRIDE_SOURCE_COMPUTED:
+        return _scan_rendered_edit_record(value, scanner, field_name, current_counterparty_name)
+    return _scan_text_field(
+        value,
+        scanner,
+        field_name,
+        current_counterparty_name,
+        is_replacement_text=entry.get("field") == "replacement_text",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Issue #238: the first reviewer's SUPERSEDED version in an override record is
+# withheld, not fatal.
+# ---------------------------------------------------------------------------
+
+#: The keys of an `overrides[]` entry that carry the FIRST reviewer's version
+#: of something the critic replaced: on a critic-stated entry the critic's
+#: restatement of it (`primary_value`, "read off its output"), on a computed
+#: one the reconciler's rendered record of the primary pass's own edits
+#: (`primary_value`, `primary_edits`) and, on a `dropped` entry, the primary's
+#: whole issue (`primary_issue`). None of them is in the delivered result: the
+#: critic's issues and transcript are what is forwarded (issue #138).
+OVERRIDE_SUPERSEDED_KEYS = ("primary_value", "primary_edits", "primary_issue")
+
+#: Set on an override entry whose superseded keys were withheld: the
+#: non-substantive facts of the detection (field name, category, rule id), the
+#: same three a whole-review block reports -- never the matched text.
+OVERRIDE_WITHHELD_KEY = "primary_withheld"
+
+
+def withhold_leaking_superseded_values(
+    model_output: dict[str, Any],
+    corpus: ConfidentialCorpus,
+    *,
+    review_id: str | None = None,
+    audit_write: AuditWrite | None = None,
+    current_counterparty_name: str | None = None,
+) -> dict[str, Any]:
+    """`model_output` with the superseded first-reviewer values of each
+    override whose superseded side the scan blocks WITHHELD (issue #238).
+
+    The leakage gate fails a whole review closed when any scanned field
+    matches, and `critic_delta.overrides[].primary_value` is a scanned field
+    on the external ruleset (it is rendered into internal `.docx` footnotes,
+    #140). But that value is not part of what the review delivers. It is the
+    version the critic REPLACED. The primary pass's output is never scanned
+    on its own, so a primary that echoed confidential material and a critic
+    that corrected it used to cost the whole review. The final result was
+    clean, and the only copy of the leak was the audit record of the
+    correction.
+
+    For each `overrides[]` entry, the keys in `OVERRIDE_SUPERSEDED_KEYS` are
+    scanned exactly as the gate scans them (same channel, same
+    replacement-text class, same corpus: `_scan_override_value`). On a hit,
+    every one of those keys is withheld from that entry. A string becomes
+    `""`, `primary_issue` is removed, and the entry gains
+    `OVERRIDE_WITHHELD_KEY` with the field, category and rule id. A
+    non-substantive audit row is written (`leakage_scan_withheld`). The
+    withheld text then reaches no one: not the analysis artifact, not
+    `get_review_detail`, not an internal footnote (which says the reviewer's
+    version was withheld, `redline_generate._critic_delta_internal_notes`).
+
+    What this does NOT relax:
+
+      - every other field, including each override's `reason`,
+        `critic_value`, `critic_edits`, `critic_issue` and `section_ref`, and
+        every delivered field (summary, issues, edits), still goes through
+        `run_leakage_gate`, which still fails the whole review closed;
+      - the corpus, the channels and the rulesets are unchanged, so a
+        restoration of our standard is exempt exactly where it already was
+        (check 2b, replacement-text class, #208) and nowhere else;
+      - text is never redacted in place. The whole superseded side of the
+        entry is dropped, so no partial quotation of the matched text
+        survives.
+
+    Never mutates `model_output`. It returns it unchanged when nothing is
+    withheld, else a shallow copy with a new `critic_delta` and a new
+    `overrides` list.
+    """
+    critic_delta = model_output.get("critic_delta")
+    if not isinstance(critic_delta, dict):
+        return model_output
+    overrides = critic_delta.get("overrides")
+    if not isinstance(overrides, list) or not overrides:
+        return model_output
+
+    scanner = LeakageScanner(corpus)
+    new_overrides: list[Any] = []
+    withheld_any = False
+    for entry in overrides:
+        if not isinstance(entry, dict):
+            new_overrides.append(entry)
+            continue
+        outcome: ScanOutcome | None = None
+        for key in OVERRIDE_SUPERSEDED_KEYS:
+            outcome = _scan_override_value(entry, key, scanner, current_counterparty_name)
+            if outcome is not None:
+                break
+        if outcome is None:
+            new_overrides.append(entry)
+            continue
+        withheld_any = True
+        _write_leakage_audit(
+            audit_write,
+            review_id=review_id,
+            field_name=outcome.field_name or "",
+            category=outcome.category or "",
+            rule_id=outcome.rule_id,
+            action="leakage_scan_withheld",
+        )
+        kept = {key: value for key, value in entry.items() if key != "primary_issue"}
+        for key in ("primary_value", "primary_edits"):
+            if key in kept:
+                kept[key] = ""
+        kept[OVERRIDE_WITHHELD_KEY] = {
+            "field_name": outcome.field_name or "",
+            "category": outcome.category or "",
+            "rule_id": outcome.rule_id,
+        }
+        new_overrides.append(kept)
+
+    if not withheld_any:
+        return model_output
+    return {**model_output, "critic_delta": {**critic_delta, "overrides": new_overrides}}
 
 
 # ---------------------------------------------------------------------------
@@ -3028,6 +3167,7 @@ def _write_leakage_audit(
     field_name: str,
     category: str,
     rule_id: str | None,
+    action: str = "leakage_scan_blocked",
 ) -> None:
     """Write a non-substantive audit row for a blocked review (issue #73 AC:
     "with an audit row"). Matches backend/src/upload_validation.py's
@@ -3043,7 +3183,7 @@ def _write_leakage_audit(
     if audit_write is None:
         return
     audit_write(
-        action="leakage_scan_blocked",
+        action=action,
         review_id=review_id,
         field_name=field_name,
         category=category,
