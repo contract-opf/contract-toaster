@@ -3,27 +3,31 @@
  *
  * The 04p2 artwork places the name in the slice's broad central face
  * (`.od-console:not(.od-plain) .od-toast-name`: left/right 20%, top 40%,
- * `max-height: 24%`) at 20 / 18 / 14 px by console step. The designer supplied
+ * `max-height: 42%`) at 20 / 18 / 14 px by console step. The designer supplied
  * the box and the sizes and explicitly did NOT supply the text algorithm. This
  * module is that algorithm, and it holds three promises:
  *
- *   1. TWO LINES AT MOST, at the size the stylesheet asks for. Nothing here
- *      shrinks type — the floor is 14 px (#600, enforced by `audit:layout`) —
- *      so a name that cannot fit is SHORTENED, never set smaller.
+ *   1. UP TO FOUR LINES (issue #236; it was two), as many as the box really
+ *      holds, at the size the stylesheet asks for. Nothing here shrinks type —
+ *      the floor is 14 px (#600, enforced by `audit:layout`) — so a name that
+ *      cannot fit is SHORTENED, never set smaller.
  *   2. MEASURED, never counted. `Mutual NDA draft-v3.docx` and
  *      `WWWWWWWWWWWWWWWWWWWWWWWW` are both 24 characters and are nowhere near
  *      the same width in Space Grotesk. Every decision below comes from
  *      `measure()`, which in the browser is a canvas `measureText` primed with
  *      the element's own computed font.
- *   3. THE START AND THE EXTENSION SURVIVE. A truncated name still has to say
- *      which document this is, so the head is kept, `.docx` is kept, and the
- *      stem's final segment (a `v7`-style version token) is kept too when it
- *      fits — `Mutual-NDA-counterparty-pa…v7.docx`.
+ *   3. THE MIDDLE GOES, EVENLY. A name that still does not fit loses its
+ *      middle, to an ellipsis, keeping an equal share of characters from the
+ *      start and from the end (never more than one apart), and the end keeps
+ *      the extension whole: `Master Services Agre…ndment 3 final.docx`. Both
+ *      ends of a long name say something — the start which agreement, the end
+ *      which amendment and version — and cutting only the end threw the
+ *      distinguishing half away.
  *
  * WHY IT EMITS HARD LINE BREAKS. The lines this module computes are joined
  * with `\n` and rendered into one `white-space: pre-wrap` element, so the
  * browser is never asked to reproduce our wrapping decisions. That matters:
- * the CSS backstop is `-webkit-line-clamp: 2`, which cuts the LAST line, which
+ * the CSS backstop is `-webkit-line-clamp: 4`, which cuts the LAST line, which
  * is exactly where `.docx` lives — a browser that wrapped one line further
  * than we predicted would silently eat the extension. With the breaks already
  * in the string the browser only has to fit each line, which `measure()` has
@@ -34,7 +38,7 @@
  * whitespace character, so a `\n`, `\r`, `\t`, U+2028 or U+2029 ALREADY in
  * the filename would paint as a forced break of its own — one this module
  * never counted, because `measureText` is blind to them, and one that pushes
- * `.docx` onto a third line for the clamp to eat. A POSIX filename may hold
+ * `.docx` onto a further line for the clamp to eat. A POSIX filename may hold
  * any of them (`projection.ts` takes `file.name` verbatim; the backend only
  * strips the ends), so `normalizeFilename` collapses whitespace runs to a
  * single space and trims the ends before anything is measured or painted.
@@ -46,9 +50,11 @@
  */
 import { useLayoutEffect, useState } from 'react';
 
-/** Lines the inscription may occupy. Paired with `-webkit-line-clamp` in
- *  `orbit.css`; they are one decision, not two opinions. */
-export const FILENAME_MAX_LINES = 2;
+/** The most lines the inscription may occupy (issue #236: the slice has room
+ *  for four). Paired with `-webkit-line-clamp` in `orbit.css`; they are one
+ *  decision, not two opinions. The lines actually used are `availableLines`,
+ *  which is this or fewer, from the real box. */
+export const FILENAME_MAX_LINES = 4;
 
 /** The ellipsis stands for the removed middle of the name. */
 export const FILENAME_ELLIPSIS = '…';
@@ -60,15 +66,6 @@ export const FILENAME_ELLIPSIS = '…';
  * wrapping on the device that rounded the other way.
  */
 const WIDTH_MARGIN_PX = 1;
-
-/**
- * A tail is only worth keeping while it stays a tail. Past this share of the
- * whole inscription it stops being "…v7.docx" and starts eating the head,
- * which is the part that says which document this is. Measured against the
- * real budget, never counted — `…-EXECUTION-COPY.docx` and `…-v7.docx` are
- * different widths at the same character count.
- */
-const TAIL_SHARE_OF_BUDGET = 0.35;
 
 /**
  * The name as it may be painted into a `white-space: pre-wrap` box: one space
@@ -239,8 +236,16 @@ export function wrapMeasured(
     // something in front of the suffix to keep — a box too narrow for the
     // suffix alone has no better answer and breaks as it always did.
     const suffixStart = rest.length - extension.length;
-    if (extension !== '' && suffixStart > 0 && rest.endsWith(extension) && take > suffixStart) {
+    if (extension !== '' && suffixStart > 0 && rest.endsWith(extension) && take >= suffixStart) {
       take = suffixStart;
+      // Cutting AT the dot leaves `.docx` alone on the next line, the orphan
+      // of issue #739 by a third route (an unbroken stem too wide for a line).
+      // Hand it the stem's last character to keep it company whenever that
+      // still fits a line of its own (issue #236).
+      const last = Array.from(rest.slice(0, suffixStart)).pop() ?? '';
+      if (last !== '' && suffixStart - last.length > 0 && fits(last + extension)) {
+        take = suffixStart - last.length;
+      }
     }
     return take;
   };
@@ -284,38 +289,60 @@ export function wrapMeasured(
 }
 
 /**
- * The tail worth protecting from the truncation: the extension, preceded by
- * the stem's last segment when that segment still leaves the head most of the
- * inscription. `Mutual-NDA-counterparty-package-v7.docx` keeps `v7.docx`,
- * because two long names from the same matter differ only there; a stem with
- * no separator at all has no such segment and keeps the extension alone.
+ * True when the last painted line is the extension and nothing else — the
+ * `.docx`-alone-on-a-line orphan of issue #739. A single line that is only the
+ * extension is a name with no stem and is not an orphan.
  */
-function protectedTail(
-  stem: string,
-  extension: string,
-  { measure, width }: FitOptions,
-  maxLines: number,
-): { head: string; tail: string } {
-  const cut = Math.max(
-    stem.lastIndexOf(' '),
-    stem.lastIndexOf('-'),
-    stem.lastIndexOf('_'),
-    stem.lastIndexOf('.'),
-  );
-  const segment = cut >= 0 ? stem.slice(cut + 1) : '';
-  const candidate = FILENAME_ELLIPSIS + segment + extension;
-  if (segment !== '' && measure(candidate) <= width * maxLines * TAIL_SHARE_OF_BUDGET) {
-    return { head: stem.slice(0, cut + 1), tail: candidate };
+function orphansExtension(lines: string[], extension: string): boolean {
+  return extension !== '' && lines.length > 1 && lines[lines.length - 1] === extension;
+}
+
+/**
+ * The last `length` UTF-16 units of `text`, never beginning inside a pair.
+ * `length` is raised to `minimum` so the extension is always whole.
+ */
+function endOf(text: string, length: number, minimum: number): string {
+  let from = Math.max(text.length - Math.max(length, minimum), 0);
+  if (
+    from > 0 &&
+    (text.charCodeAt(from) & 0xfc00) === 0xdc00 &&
+    (text.charCodeAt(from - 1) & 0xfc00) === 0xd800
+  ) {
+    from += 1;
   }
-  return { head: stem, tail: FILENAME_ELLIPSIS + extension };
+  return text.slice(from);
+}
+
+/**
+ * The name with `kept` characters of it left: half from the start and half from
+ * the end, joined by an ellipsis standing for the removed middle (issue #236).
+ *
+ * An odd `kept` gives the extra character to the start, so the two ends never
+ * differ by more than one. The end is never shorter than the extension, so
+ * `.docx` always survives whole, even when the box is so narrow that this makes
+ * the end longer than the start.
+ */
+export function middleTruncate(name: string, kept: number): string {
+  const text = normalizeFilename(name);
+  const { extension } = splitExtension(text);
+  const head = Math.ceil(kept / 2);
+  const tail = Math.floor(kept / 2);
+  // Nothing to cut: the two ends already cover the whole name.
+  if (head + Math.max(tail, extension.length) >= text.length) return text;
+  return (
+    trimEnd(cutAt(text, head)) +
+    FILENAME_ELLIPSIS +
+    endOf(text, tail, extension.length).replace(/^\s+/, '')
+  );
 }
 
 /**
  * The lines to paint for `name`, at most `maxLines` of them.
  *
- * Whole when it fits. Otherwise the longest head that still leaves the tail on
- * screen, found by measuring — never by counting characters, and never by
- * shrinking the type.
+ * Whole when it fits. Otherwise the MIDDLE is replaced by an ellipsis, keeping
+ * an equal share of the start and of the end (the end carries the extension),
+ * as many characters as still fit — found by measuring, never by counting
+ * characters, and never by shrinking the type.
  *
  * The name is normalized before anything else happens, so the only line breaks
  * in the result are the ones measured here. Every return path below goes
@@ -327,59 +354,48 @@ export function fitFilename(name: string, options: FitOptions): string[] {
   const text = normalizeFilename(name);
   if (text === '' || options.width <= 0) return [text];
 
+  const { extension } = splitExtension(text);
   const whole = wrapMeasured(text, options);
-  if (whole.length <= maxLines) return whole;
+  if (whole.length <= maxLines && !orphansExtension(whole, extension)) return whole;
 
-  const { stem, extension } = splitExtension(text);
-  const { head, tail } = protectedTail(stem, extension, options, maxLines);
   /**
-   * The lines for a head of `length`, wrapped at the chunk boundaries — and,
-   * only when that overflows the budget, wrapped again with in-chunk breaks
-   * allowed (issue #78 part 1).
+   * The most characters of the name that fit, and the lines they make, with
+   * lines ending at the chunk boundaries (`packed` false) or anywhere
+   * (`packed` true, issue #78 part 1). Null when not even the ellipsis and the
+   * extension fit, or when the result would paint the extension alone.
    *
-   * WHY THE SECOND WRAP EXISTS. `wrapMeasured` only ever breaks inside a chunk
-   * that cannot fit an empty line, so a separator-heavy name spends line 1 on
-   * whatever fits before the first separator and throws the rest of that line
-   * away: `EIAA_Northwestern_University_…_FINAL.docx` painted as
-   * `["EIAA_", "Northw….docx"]` in a 143px box, with 88px of line 1 unused
-   * because the next chunk could not use it. The head that survived was 11
-   * characters where 19 fit. Filling line 1 costs a mid-chunk break, which is
-   * why it is not the default — `Mutual NDA` / `draft-v3.docx` must keep
-   * breaking at its separators — but a name on this path is ALREADY losing its
-   * middle to an ellipsis, so the prettier wrap has nothing left to protect.
-   *
-   * WHY IT IS NOT TRIED ON THE WHOLE NAME. `fitFilename` returns the
-   * chunk-boundary wrap untouched whenever the whole name already fits, above:
-   * a name that needs no ellipsis is painted exactly as it always was.
+   * Binary search: greedy wrapping is very nearly monotonic in `kept` but not
+   * provably so, so the answer is the largest value actually VERIFIED to fit
+   * rather than the last probe.
    */
-  const attempt = (length: number): string[] => {
-    const candidate = trimEnd(cutAt(head, length)) + tail;
-    const chunked = wrapMeasured(candidate, options);
-    if (chunked.length <= maxLines) return chunked;
-    return wrapMeasured(candidate, { ...options, packed: true });
+  const search = (packed: boolean): { kept: number; lines: string[] } | null => {
+    let best: { kept: number; lines: string[] } | null = null;
+    let low = 0;
+    let high = Math.max(text.length - 1, 0);
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2);
+      const lines = wrapMeasured(middleTruncate(text, middle), { ...options, packed });
+      if (lines.length <= maxLines && !orphansExtension(lines, extension)) {
+        best = { kept: middle, lines };
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+    return best;
   };
 
-  // Binary search the longest head that still fits. Greedy wrapping is very
-  // nearly monotonic in the head's length but not provably so, so the answer
-  // is the longest length actually VERIFIED to fit rather than whatever the
-  // search's last probe happened to be.
-  let best: string[] | null = null;
-  let low = 0;
-  let high = head.length;
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    const lines = attempt(middle);
-    if (lines.length <= maxLines) {
-      best = lines;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-  // Nothing fits, not even the tail alone: the box is narrower than one
-  // ellipsis and an extension. Show the start of the name and let the CSS
-  // clamp be what it is — no width can honour the promise here.
-  return best ?? whole.slice(0, maxLines);
+  // Breaking at separators reads better than breaking inside a word
+  // (`Servic` / `es`), so the in-word wrap is used only when it keeps clearly
+  // more of the name: at least a fifth more characters.
+  const chunked = search(false);
+  const packed = search(true);
+  const best =
+    packed && (!chunked || packed.kept * 0.8 > chunked.kept) ? packed : chunked;
+  // Nothing fits, not even one ellipsis and the extension: the box is narrower
+  // than that. Show the start of the name and let the CSS clamp be what it is —
+  // no width can honour the promise here.
+  return best?.lines ?? whole.slice(0, maxLines);
 }
 
 /** One canvas for the whole console; a fresh element per measurement would
@@ -419,6 +435,36 @@ export function measureIn(node: HTMLElement): MeasureText | null {
     measured.set(text, width);
     return width;
   };
+}
+
+/**
+ * How many lines of the inscription's own type the box really holds, from one
+ * up to `FILENAME_MAX_LINES` (issue #236): its `max-height` divided by its line
+ * height, both read from the element rather than restated here. A percentage
+ * `max-height` resolves against the slice, which is the element's containing
+ * block. Where either figure cannot be read (jsdom has no layout) the answer is
+ * the maximum, which is the box's design.
+ *
+ * A pixel of slack absorbs the sub-pixel rounding of a percentage: four lines in
+ * a box that is 99.6px against 88px of text are four lines.
+ */
+export function availableLines(node: HTMLElement): number {
+  const style = getComputedStyle(node);
+  const fontSize = Number.parseFloat(style.fontSize);
+  const lineHeight =
+    style.lineHeight.endsWith('px') && Number.parseFloat(style.lineHeight) > 0
+      ? Number.parseFloat(style.lineHeight)
+      : fontSize * 1.1;
+  const raw = style.maxHeight;
+  let height = Number.NaN;
+  if (raw.endsWith('px')) height = Number.parseFloat(raw);
+  else if (raw.endsWith('%')) {
+    const parent = node.parentElement?.clientHeight ?? 0;
+    height = (parent * Number.parseFloat(raw)) / 100;
+  }
+  if (!(height > 0) || !(lineHeight > 0)) return FILENAME_MAX_LINES;
+  const lines = Math.floor((height + 1) / lineHeight);
+  return Math.min(Math.max(lines, 1), FILENAME_MAX_LINES);
 }
 
 /**
@@ -477,7 +523,7 @@ export function useFittedFilename(
       const width = node.clientWidth - WIDTH_MARGIN_PX;
       const measure = width > 0 ? measureIn(node) : null;
       const next = measure
-        ? fitFilename(text, { measure, width }).join('\n')
+        ? fitFilename(text, { measure, width, maxLines: availableLines(node) }).join('\n')
         : text;
       setFitted((current) => (current === next ? current : next));
     };

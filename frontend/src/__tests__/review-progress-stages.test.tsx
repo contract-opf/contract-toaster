@@ -40,6 +40,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import ReviewSubmission from '../ReviewSubmission';
+import { donenessFilter } from '../orbit-diner/doneness';
 import { stages } from '../orbit-diner/state';
 import type { Stage } from '../orbit-diner/types';
 import {
@@ -144,7 +145,10 @@ describe('staged review progress — the toast darkens through four real stages'
     // itself through a filter custom property, keyed to the reported stage.
     const slice = document.querySelector<HTMLElement>('[data-part="slice"]')!;
     expect(slice.getAttribute('style')).toContain('--od-doneness');
-    expect(slice.getAttribute('style')).toContain(stages[token as Stage].filter);
+    // Issue #236: the filter is the doneness table's, one step per stage (the
+    // stage's own number is its level), not the kit's stage brightness.
+    expect(slice.getAttribute('style')).toContain(donenessFilter(step));
+    expect(slice.getAttribute('data-doneness')).toBe(String(step));
 
     // The short label this fixture names is the one the stage table carries —
     // the fixture is a second reading of the wire contract, not a copy of the

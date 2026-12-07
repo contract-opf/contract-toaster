@@ -1,4 +1,8 @@
 import type { Cost, ReviewModel, Stage, MotionEvent } from "./types";
+/* Local divergence from the supplier kit (issue #236): the `filter` on each
+   stage below is the kit's own and is kept so a supplier patch still diffs
+   cleanly, but the console no longer paints it. The toast's browning is
+   `doneness.ts`, which takes each stage's `step` as its level. */
 export const stages: Record<
   Stage,
   { step: number; label: string; caption: string; filter: string }

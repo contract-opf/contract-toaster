@@ -12,6 +12,7 @@ import {
 import { MaterialArt, SmallArt } from "./MaterialArt";
 import { useArtworkGate } from "./artworkGate";
 import { consoleSize, useConsoleWidth } from "./consoleWidth";
+import { donenessLevel, donenessStyleValue } from "./doneness";
 import { useFittedFilename } from "./filename";
 import { platePath } from "./plates";
 import { createMotion, motionStyles, type MotionController } from "./motion";
@@ -533,12 +534,9 @@ export function OrbitDiner({
     m.filename ?? "",
     `${consoleWidth}/${plainView}`,
   );
-  const renderedStage =
-    m.status === "ERROR"
-      ? "brightness(.23) saturate(.25)"
-      : working
-        ? (stage?.filter ?? "brightness(1)")
-        : "brightness(.97)";
+  // Issue #236. Untoasted white on upload, darker at each real stage, fully
+  // toasted when done; ERROR stays burnt. See `doneness.ts`.
+  const renderedStage = donenessStyleValue(m);
   const recommended =
     m.preflight?.classification === "ok" &&
     active.some((x) => x.playbook_id === m.preflight?.recommendedPlaybookId) &&
@@ -1124,6 +1122,9 @@ export function OrbitDiner({
                   type="button"
                   className="od-slice"
                   data-part="slice"
+                  data-doneness={
+                    m.status === "ERROR" ? "burnt" : donenessLevel(m)
+                  }
                   style={{ "--od-doneness": renderedStage } as CSSProperties}
                   aria-label={
                     m.hasOutput

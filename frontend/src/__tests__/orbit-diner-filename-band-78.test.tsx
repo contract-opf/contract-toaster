@@ -2,6 +2,11 @@
  * orbit-diner-filename-band-78.test.tsx — the two follow-ups #739 deferred
  * (issue #78, epic #729).
  *
+ * UPDATE (issue #236): the inscription now has four lines and cuts the middle
+ * of a name that does not fit, evenly, instead of keeping a long head. Part 1
+ * below is rewritten to say that; the arithmetic it quotes is the history of
+ * #78's two-line version.
+ *
  * ## Be honest about what this proves
  *
  * The same caveat as `orbit-diner-filename.test.tsx`: vitest runs jsdom with
@@ -81,21 +86,6 @@ import {
  */
 const SEPARATOR_HEAVY = 'EIAA_Northwestern_University_2026_redline_round3_final_FINAL.docx';
 
-/** What the chunk-boundary-only wrap painted, quoted from #78. */
-const BEFORE = ['EIAA_', 'Northw….docx'];
-/** …and the head it preserved: eleven characters. */
-const BEFORE_HEAD = 'EIAA_Northw';
-
-/** The head the box can actually carry, worked out in the header above. */
-const REACHABLE_HEAD = 'EIAA_Northwestern_U';
-
-/** Everything painted before the ellipsis: the part of the real name kept. */
-function headOf(lines: string[]): string {
-  const painted = lines.join('');
-  const cut = painted.indexOf(FILENAME_ELLIPSIS);
-  return cut === -1 ? painted : painted.slice(0, cut);
-}
-
 /** Every line is inside the box, and there are no more than `maxLines`. */
 function expectInside(lines: string[], box: Box): void {
   const measure = metricsAt(box.font);
@@ -108,47 +98,37 @@ function expectInside(lines: string[], box: Box): void {
   }
 }
 
-describe('issue #78 — a separator-heavy name fills line 1 before it truncates', () => {
+describe('issue #78 / #236 — a separator-heavy name is cut evenly in the middle', () => {
   const lines = fitFilename(SEPARATOR_HEAVY, {
     measure: metricsAt(DESKTOP.font),
     width: DESKTOP.width,
   });
-  const measure = metricsAt(DESKTOP.font);
 
   it('is measured against the box #78 quotes: 143px at 20px', () => {
     // If this ever moves, every number in this file's header is stale.
     expect([DESKTOP.width, DESKTOP.font]).toEqual([143, 20]);
   });
 
-  it('leaves no room on line 1 that the name could have used', () => {
-    // The defect, stated as a measurement rather than as a character count:
-    // one more character of the real name does not fit. On the old wrap line 1
-    // was `EIAA_` (55.2px of 143px) and the next character fitted easily.
-    const first = lines[0];
-    expect(SEPARATOR_HEAVY.startsWith(first)).toBe(true);
-    expect(first).not.toBe(BEFORE[0]);
-    expect(
-      measure(first + SEPARATOR_HEAVY[first.length]),
-      `line 1 still has room for ${JSON.stringify(SEPARATOR_HEAVY[first.length])}`,
-    ).toBeGreaterThan(DESKTOP.width);
-  });
-
-  it('keeps 19 characters of head where it used to keep 11', () => {
-    const head = headOf(lines);
+  it('keeps the real start and the real end of the name, in equal measure', () => {
+    // #78 wanted the head to use the room on line 1; issue #236 replaced the
+    // head-heavy cut (a long head, a bare `….docx`) with an even one. Whatever
+    // is kept at either end is a real piece of the real name, and the two ends
+    // differ by at most one character.
+    const [head, tail] = lines.join('').split(FILENAME_ELLIPSIS);
     expect(SEPARATOR_HEAVY.startsWith(head)).toBe(true);
-    expect(head.length).toBeGreaterThan(BEFORE_HEAD.length);
-    expect(head).toBe(REACHABLE_HEAD);
+    expect(SEPARATOR_HEAVY.endsWith(tail)).toBe(true);
+    expect(Math.abs(head.length - tail.length)).toBeLessThanOrEqual(1);
+    // More than the eleven characters (`EIAA_Northw`) the old wrap kept.
+    expect(head.length).toBeGreaterThan(11);
   });
 
-  it('still paints two lines, inside the box, ending in .docx', () => {
-    // The #739 promises are not traded away for the longer head.
+  it('paints at most four lines, inside the box, ending in .docx', () => {
+    // The #739 promises are not traded away for the even cut.
     expectInside(lines, DESKTOP);
     const last = lines[lines.length - 1];
-    expect(last).not.toBe('docx');
+    expect(last).not.toBe('.docx');
     expect(last).toMatch(/\.docx$/);
-    expect(lines.join('')).toBe(
-      `${REACHABLE_HEAD}${FILENAME_ELLIPSIS}${splitExtension(SEPARATOR_HEAVY).extension}`,
-    );
+    expect(lines.join('')).toContain(splitExtension(SEPARATOR_HEAVY).extension);
   });
 
   it('does not reach for an in-chunk break when the name fits without one', () => {

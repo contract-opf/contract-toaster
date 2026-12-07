@@ -201,7 +201,7 @@
      forced break nothing measured. */
   white-space: pre-wrap;
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;
   overflow: hidden;
   mix-blend-mode: multiply;
@@ -213,7 +213,16 @@
   left: 20%;
   right: 20%;
   top: 40%;
-  max-height: 24%;
+  /* Issue #236: four lines (it was two, at 24%). 4 x 1.1 x the font size is
+     88px at 20px type and 62px at 14px, against a slice 238px and 158px wide
+     and tall at those steps: 42% is 100px and 66px, so each holds four lines.
+     `top` is where the block's CENTRE sits, not its top edge: only the upper
+     ~60% of a raised slice shows above the toaster (about 45% while it is
+     lowered into the slot), so a block that grew down from 40% would put its
+     third and fourth lines behind the shell. Centred on 40% a four-line name
+     spans 21-59% and a short one stays where the eye expects it. */
+  max-height: 42%;
+  transform: translateY(-50%);
   text-wrap: balance;
 }
 .od-toast-texture {

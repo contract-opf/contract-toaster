@@ -1,8 +1,8 @@
 /**
  * orbit-diner-filename.test.tsx — the filename inscription fits the bread's
- * central face on two lines at most, measured rather than counted, with the
- * start and the extension preserved (issue #739, owner decision O1, epic
- * #729).
+ * central face on four lines at most, measured rather than counted, with the
+ * middle truncated evenly and the extension preserved (issue #739, owner
+ * decision O1, epic #729; four lines and the even middle cut are issue #236).
  *
  * ## Be honest about what this proves
  *
@@ -93,9 +93,9 @@ const UNBROKEN =
   'Nondisclosureagreementwiththecounterpartysupplieronboardingrevision' +
   'fourteenexecutioncopyforreviewandsignaturesixteo.docx';
 
-/** Same length, wildly different width — the anti-character-count pair. */
-const NARROW_26 = 'lillilliltilliltillil.docx';
-const WIDE_26 = 'MWMWMWMWMWMWMWMWMWMWM.docx';
+/** Same length (39), wildly different width — the anti-character-count pair. */
+const NARROW_26 = `${'li'.repeat(17)}.docx`;
+const WIDE_26 = `${'MW'.repeat(17)}.docx`;
 
 /**
  * Names carrying astral characters — one UTF-16 code unit each half, one
@@ -157,7 +157,7 @@ describe('issue #739 — the safe rectangle, derived from the shipped stylesheet
     expect(inscriptionShare()).toBeCloseTo(0.6, 10);
   });
 
-  it('holds two lines of the declared type at both ends of the range', () => {
+  it('holds four lines of the declared type at both ends of the range', () => {
     const lineHeight = Number.parseFloat(valueOf('.od-toast-name', 'line-height'));
     expect(lineHeight).toBeGreaterThan(0);
     for (const box of [DESKTOP, PHONE]) {
@@ -180,6 +180,7 @@ describe('issue #739 — the safe rectangle, derived from the shipped stylesheet
     // One decision, not two opinions: a clamp of 3 with an algorithm of 2
     // wastes a line, and a clamp of 2 with an algorithm of 3 eats `.docx`.
     expect(Number(valueOf('.od-toast-name', '-webkit-line-clamp'))).toBe(FILENAME_MAX_LINES);
+    expect(FILENAME_MAX_LINES).toBe(4);
   });
 
   it('paints the breaks the algorithm chose rather than re-deciding them', () => {
@@ -209,18 +210,19 @@ describe('issue #739 — the short fixture is painted whole', () => {
 });
 
 describe('issue #739 — a long name is shortened by measurement, not by counting', () => {
-  it('puts a 120-character name on two lines, keeping the start and .docx', () => {
+  it('puts a 120-character name on four lines, keeping both ends and .docx', () => {
     expect(LONG).toHaveLength(120);
     for (const box of [PHONE, DESKTOP]) {
       const lines = fitIn(LONG, box);
       expectInside(lines, box);
       const painted = lines.join('\n');
-      expect(painted.startsWith('Mutual-Non')).toBe(true);
       expect(painted).toContain(FILENAME_ELLIPSIS);
       expect(painted.endsWith('.docx')).toBe(true);
-      // The stem's final segment survives beside the extension: two names from
-      // one matter differ only in the version token.
-      expect(painted.endsWith(`${FILENAME_ELLIPSIS}v7.docx`)).toBe(true);
+      const [head, tail] = painted.split(FILENAME_ELLIPSIS).map((side) => side.replace(/\n/g, ''));
+      // The start of the name AND its end survive, in equal measure.
+      expect(LONG.startsWith(head.replace(/\s/g, ''))).toBe(true);
+      expect(LONG.replace(/\s/g, '').endsWith(tail.replace(/\s/g, ''))).toBe(true);
+      expect(Math.abs(head.length - tail.length)).toBeLessThanOrEqual(2);
       expect(painted.length).toBeLessThan(LONG.length);
     }
   });
@@ -243,10 +245,15 @@ describe('issue #739 — a long name is shortened by measurement, not by countin
     // character-count limit; glyph widths vary, measure". A character-count
     // implementation cannot tell these two apart.
     expect(NARROW_26).toHaveLength(WIDE_26.length);
-    expectWhole(fitIn(NARROW_26, PHONE), NARROW_26);
+    const narrow = fitIn(NARROW_26, DESKTOP);
+    expectWhole(narrow, NARROW_26);
+    expectInside(narrow, DESKTOP);
     const wide = fitIn(WIDE_26, PHONE);
     expect(wide.join('\n')).toContain(FILENAME_ELLIPSIS);
     expectInside(wide, PHONE);
+    // More of the narrow name survives than of the wide one in the same box.
+    const kept = (lines: string[]): number => lines.join('').replace(FILENAME_ELLIPSIS, '').length;
+    expect(kept(fitIn(NARROW_26, PHONE))).toBeGreaterThan(kept(wide));
   });
 
   it('keeps as much of the head as the box allows', () => {
@@ -263,7 +270,7 @@ describe('issue #739 — a long name is shortened by measurement, not by countin
     expect(LONG.startsWith(roomier.replace(/\n/g, ''))).toBe(true);
   });
 
-  it('never emits a third line, however narrow the box', () => {
+  it('never emits a fifth line, however narrow the box', () => {
     for (const width of [8, 20, 40, 60]) {
       const lines = fitFilename(LONG, { measure: metricsAt(14), width });
       expect(lines.length).toBeLessThanOrEqual(FILENAME_MAX_LINES);
@@ -336,7 +343,7 @@ describe('issue #739 \u2014 whitespace already in the name is not a line break',
     `${LONG.slice(0, 60)}\n${LONG.slice(60)}`,
   ];
 
-  it('paints at most two lines for a name carrying \\n, \\r or \\t', () => {
+  it('paints at most four lines for a name carrying \\n, \\r or \\t', () => {
     for (const name of WHITESPACE_NAMES) {
       for (const box of [PHONE, DESKTOP]) {
         const lines = fitIn(name, box);
@@ -510,7 +517,7 @@ describe('issue #739 — what the console paints', () => {
     expectInside(lines, { ...DESKTOP, width: DOM_BOX - 1, font: 16 });
   });
 
-  it('paints at most two lines when the filename itself carries a newline', () => {
+  it('paints at most four lines when the filename itself carries a newline', () => {
     // The DOM half of the whitespace claim, and the reason it is here as well
     // as against `fitFilename`: `pre-wrap` is a property of the RENDERED
     // element, so only the rendered `textContent` proves the clamp is never
@@ -554,6 +561,35 @@ describe('issue #739 — what the console paints', () => {
     renderConsole(consoleModel({ filename: WIDE_26 }));
     expect(inscription().textContent).toContain(FILENAME_ELLIPSIS);
     expect(inscription().textContent?.endsWith('.docx')).toBe(true);
+  });
+
+  it('allows four lines: a name too long for two is painted whole across three or four', () => {
+    // Issue #236. The inscription's box holds four lines; the console used to
+    // stop at two. This name needs more than two at the box's 119px and fits
+    // four, so it must arrive whole, with its breaks already in it.
+    const name = 'Services Agreement Amendment 3 final.docx';
+    renderConsole(consoleModel({ filename: name }));
+    const text = inscription().textContent ?? '';
+    const lines = text.split('\n');
+    expect(lines.length).toBeGreaterThan(2);
+    expect(lines.length).toBeLessThanOrEqual(4);
+    expect(text).not.toContain(FILENAME_ELLIPSIS);
+    expect(text.replace(/\s+/g, ' ')).toBe(name);
+    expect(lines[lines.length - 1]).toMatch(/\.docx$/);
+    expect(lines[lines.length - 1]).not.toBe('.docx');
+  });
+
+  it('cuts the middle, not the end, when even four lines are not enough', () => {
+    renderConsole(consoleModel({ filename: LONG }));
+    const text = inscription().textContent ?? '';
+    expect(text.split('\n').length).toBeLessThanOrEqual(4);
+    const [head, tail] = text.replace(/\n/g, '').split(FILENAME_ELLIPSIS);
+    expect(head.length).toBeGreaterThan(10);
+    expect(tail.length).toBeGreaterThan(10);
+    expect(Math.abs(head.length - tail.length)).toBeLessThanOrEqual(2);
+    expect(text.endsWith('.docx')).toBe(true);
+    // The whole name still reaches the accessible name and the tooltip.
+    expect(slice()).toHaveAttribute('title', LONG);
   });
 
   it('paints a short name unshortened', () => {
@@ -808,7 +844,10 @@ describe('issue #739 — the extension is never painted alone', () => {
         ).toMatch(/\.docx$/);
       }
     }
-  });
+    // Deriving the box at ~1000 widths re-reads the whole stylesheet each time
+    // (about 25 CPU-seconds on a loaded machine); the fits themselves take
+    // under half a second. The ceiling is for the derivation, not the fit.
+  }, 120_000);
 
   it('still breaks a name that has no extension exactly as before', () => {
     const lines = fitIn('Mutual NDA draft-v3', DESKTOP);
