@@ -458,6 +458,20 @@ rationale. Output that leaks internal material fails the review rather than bein
 deliverable (see [docs/threat-model.md → Model output leakage](docs/threat-model.md#model-output-leakage)
 for the full threat treatment and mechanism).
 
+**One exception: the first reviewer's superseded version is withheld, not fatal (issue #238).** An
+override record (`critic_delta.overrides[]`) carries the first reviewer's version of what the critic
+replaced, in `primary_value` and, on a computed entry, `primary_edits` and `primary_issue`. That
+version is not part of the delivered review, because the critic's result is final (ADR 0001). The
+primary pass's output is never scanned on its own, so a primary that echoed confidential material and
+a critic that corrected it used to fail the whole review on the audit record of the correction (the
+#49 re-measure lost one of four reviews this way). Before stage 5, `review_spine.run_review` calls
+`leakage_scan.withhold_leaking_superseded_values`. It scans those keys exactly as the gate does (same
+channel, same rulesets, same #208 replacement-text exemption for our standard). On a hit it empties
+them on that entry and marks it `primary_withheld` with the field, category and rule id (never the
+text). The internal footnote then says the reviewer's version was withheld. Every other field still
+fails the whole review closed, including each override's `critic_value`, `reason`, `critic_*` and
+`section_ref` and every delivered field. The withheld text reaches no artifact, view or document.
+
 **Why we don't fine-tune.** See [docs/design-notes.md](docs/design-notes.md). In brief: fine-tuning isn't available for Opus, and 50 examples is too few to overcome a pre-trained model's prior. A codified playbook alone already gives us instant updates without retraining. The design intent, if retrieval is ever wired in and activated, is that RAG would additionally preserve the audit trail that fine-tuning would lose and add per-decision precedent citations — retrieval is dormant by decision today, so no retrieval-based audit trail or citation reaches the model or the output yet (see [Retrieval status](#retrieval-status-dormant-by-decision) and [docs/rag-dormant.md](docs/rag-dormant.md)).
 
 ### Standard-form comparison
