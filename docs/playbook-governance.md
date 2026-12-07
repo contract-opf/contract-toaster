@@ -339,8 +339,12 @@ and refuses (`OpfDerivedMismatchError`, JSON pointers only, no document value) a
 `manifest.hard_rules` or precedent references differ from their recomputation, that lists a retired
 Floor line (`floor.x_retired`) as still active, or whose signed invariant no longer matches its
 `x_signed_hash`. The reference compiler's capped variant lists, labels and part maps are not
-re-derived here (that is `build_digest_v5`, which this repo does not carry); the engine validator and
-the vendored conformance vectors cover them. With no manifest, `hard_ledger.ledger_gap` makes the
+re-derived here (that is `build_digest_v5`, which this repo does not carry; owner decision of
+2026-12-07 on #197: it is not to be ported); the engine validator covers them. Instead
+`tests/test_opf_conformance_integrity_197.py` holds the reduced check against the vendored engine
+conformance vectors so drift fails the build: every valid vector must pass, every tampered variant in
+a covered class must be refused, and the classes deliberately not re-derived (capped lists, labels,
+part maps) are an explicit expected-pass list that fails if the check ever starts catching one. With no manifest, `hard_ledger.ledger_gap` makes the
 prompt composition record that the hard-rule ledger is empty rather than leaving it silent.
 
 Intake also enforces one citation rule of OPF-SPEC §4 that the schema cannot express: a validator

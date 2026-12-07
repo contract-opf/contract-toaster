@@ -23,7 +23,11 @@ replaced 0.5 / digest 4 in place; the owner's 2026-10-06 direction on issue
   (`OPF_CONFORMANCE_DIR`, `OPF_CONFORMANCE_VECTORS_DIR`) and every test reads
   it from there. `tests/test_opf_canonicalize.py` replays every vector's
   `canonical` / `content_hash` / `section_digests`, and
-  `tests/test_opf_load.py` loads every vector as the engine emits it.
+  `tests/test_opf_load.py` loads every vector as the engine emits it, and
+  `tests/test_opf_conformance_integrity_197.py` runs the reduced intake
+  integrity check (`scripts/opf_integrity.py`) over every vector and over
+  tampered variants of each (issue #197: the engine publishes valid vectors
+  only, so the tampered cases are derived here, never added to this directory).
 
 OPF 0.2 and 0.3 (with digest 2) were deleted by issue #128, and OPF 0.5 (with
 digest 4) by issue #177, not kept beside 0.6. They stay in this repo's git
@@ -38,7 +42,9 @@ that names 0.6 (`scripts/opf_load.py`).
 | `playbook.schema-0.6.json` | `v2.0.0` (`be3a76b`) | `b2a925811fd661c5d7c11eaa768444fa63764b479c34fff9a50187c580668bf2` |
 | `conformance-0.6/` (manifest + vectors, concatenated) | `v2.0.0` (`be3a76b`) | `453c3d3cfacb90578c7b289580169dba3645ba1ee6713417fe0e50c138e16c59` |
 
-The vendored set is byte-identical to the engine's `v2.0.0` tag, and the
+The vendored set is byte-identical to the engine's `v2.0.0` tag and to its
+current `main` (`c183d4e`, checked 2026-12-07: `spec/conformance/0.6/` and
+`spec/playbook.schema-0.6.json` are unchanged since the tag), and the
 conformance pin above is the one `tests/test_opf_schema_sync.py` checks
 (`UPSTREAM_CONFORMANCE_SHA256`). The engine's public history was rewritten
 before that release, so a commit id recorded here before 2026-11-07 no longer

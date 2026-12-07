@@ -41,7 +41,10 @@ because no single span covers a joined text.
 
 What it does NOT do is re-derive the capped variant lists, the labels or the
 part maps; a forged text inside a variant is still caught only by the hash and
-the engine-side validator. The error messages carry JSON pointers only, never
+the engine-side validator. That scope is an owner decision (#197, 2026-12-07:
+do not port build_digest_v5) and is pinned by
+tests/test_opf_conformance_integrity_197.py, which runs this check over the
+engine's conformance vectors and lists the uncaught classes explicitly. The error messages carry JSON pointers only, never
 a value from the document.
 """
 
