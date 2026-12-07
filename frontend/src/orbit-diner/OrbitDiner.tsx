@@ -767,6 +767,27 @@ export function OrbitDiner({
             </div>
           )}
         </dl>
+        {/* Issue #196. The precedent behind each change, as escaped text:
+            the model already holds only opaque `alias@version §path` strings
+            here, never clause text. Absent on a non-OPF review. */}
+        {m.result.precedent && m.result.precedent.length > 0 && (
+          <div data-testid="review-precedent-basis">
+            <p>
+              <strong>Precedent behind each change</strong>
+            </p>
+            <ul className="od-fine od-precedent-list">
+              {m.result.precedent.map((row) => (
+                <li
+                  key={row.position}
+                  data-testid={`review-precedent-basis-${row.position}`}
+                  data-resolved={row.resolved ? "true" : "false"}
+                >
+                  {`Change ${row.position}. ${row.text}`}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         {manual && m.result.reason && !m.result.failureCause && (
           <p className="od-fine">
             <code data-testid="review-failing-stage">

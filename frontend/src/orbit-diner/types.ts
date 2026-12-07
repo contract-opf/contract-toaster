@@ -114,6 +114,12 @@ export interface Result {
   copy?: string;
   confidenceBand?: string;
   issueCount?: number;
+  /**
+   * Issue #196: the precedent behind each finding that carries a verdict, as
+   * plain lines (`Precedent: alias@version §path`, or an honest "could not be
+   * verified"). Escaped text only; absent on a non-OPF review.
+   */
+  precedent?: { position: number; text: string; resolved: boolean }[];
   criticContested?: number;
   criticAdded?: number;
   /**
