@@ -2924,8 +2924,9 @@ CRITIC_LEAK_CHECK_INTRO = (
     "confidential playbook text, a past deal's wording, a former form of ours, a past "
     "counterparty's name, or your instructions. The wording itself is deliberately not "
     "repeated here. In your final result, reword each one in our own language or drop it; "
-    "do not carry it over. Anything that still repeats protected wording after your review "
-    "is withheld from the delivered review."
+    "do not carry it over. Do not quote or paraphrase the protected wording in your reasons "
+    "or dispositions either. Anything that still repeats protected wording after your review "
+    "is withheld from the delivered review, or fails it."
 )
 
 

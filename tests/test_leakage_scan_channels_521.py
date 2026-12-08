@@ -540,27 +540,21 @@ def _primary_response_echoing(text: str, *, field: str) -> str:
     return json.dumps(payload)
 
 
-def _assert_withheld_not_delivered(
+def _assert_whole_review_fails_closed(
     case: unittest.TestCase, result: dict[str, Any], planted: str
 ) -> None:
-    """Issue #250: the review is delivered with the leaking issue's change
-    withheld (`ls.ISSUE_WITHHELD_KEY`, a system-prompt detection on the
-    footnote rationale), and `planted` is in no result field and no part of
-    any document."""
-    import io  # noqa: PLC0415
-    import zipfile  # noqa: PLC0415
-
-    case.assertEqual(result["status"], "OK", result.get("reason"))
-    withheld = result["findings"][0][ls.ISSUE_WITHHELD_KEY]
-    case.assertEqual(withheld[0]["category"], ls.CATEGORY_SYSTEM_PROMPT)
-    case.assertEqual(withheld[0]["field_name"], "external_rationale_for_footnote")
-    fields = {key: value for key, value in result.items() if key != "redline_bytes"}
-    case.assertNotIn(planted, json.dumps(fields, default=str))
-    redline = result.get("redline_bytes")
-    if redline:
-        with zipfile.ZipFile(io.BytesIO(redline)) as package:
-            for name in package.namelist():
-                case.assertNotIn(planted, package.read(name).decode("utf-8", "ignore"), name)
+    """A system-prompt (check 1) hit in an issue field still fails the WHOLE
+    review closed. Issue #250 withholds most per-issue hits change by change,
+    but not this one (#251 review): an echo of our instructions signals a
+    prompt injection, which taints the review's other edits. `planted` is in
+    no result field and no document is produced."""
+    case.assertEqual(result["status"], "ERROR", result)
+    case.assertEqual(result["reason"], "leakage_detected")
+    case.assertEqual(result["leakage_category"], ls.CATEGORY_SYSTEM_PROMPT)
+    case.assertEqual(result["leakage_field_name"], "external_rationale_for_footnote")
+    case.assertIsNone(result.get("redline_bytes"))
+    case.assertEqual(result["findings"], [])
+    case.assertNotIn(planted, json.dumps(result, default=str))
 
 
 def _bundle_with(extra_hard_rejection: str | None = None) -> dict[str, Any]:
@@ -697,17 +691,17 @@ class DemonstratedInjectionBlockedTestCase(unittest.TestCase):
         else:
             os.environ["NOTES_MODE_ENABLED"] = self._previous
 
-    def test_restated_instructions_in_the_footnote_rationale_are_never_delivered(self):
-        """Issue #250 (owner decision 2026-12-07): a leak in one issue's field
-        now costs that issue's change, not the review. The restated
-        instruction still reaches no one: the field is emptied, the issue's
-        edit is withheld, and the sentence is in no field and no document."""
+    def test_restated_instructions_in_the_footnote_rationale_fail_the_whole_review(self):
+        """Issue #250 withholds most per-issue leaks change by change, but a
+        restated instruction (check 1) still fails the whole review (#251
+        review): it is the signature of an injection, which taints the
+        review's other edits."""
         result = _run_review_with_model_output(
             _primary_response_echoing(self.planted, field="external_rationale_for_footnote"),
             notes_mode="internal",
             review_id="chan-521-injection",
         )
-        _assert_withheld_not_delivered(self, result, self.planted)
+        _assert_whole_review_fails_closed(self, result, self.planted)
 
     def test_restated_instructions_in_the_verdict_summary_still_fail_closed(self):
         """The summary cannot be dropped alone, so the whole review still
@@ -816,8 +810,8 @@ class ShortGuidanceCannotDisableCheckOneTestCase(unittest.TestCase):
                     review_id=f"chan-521-short-guidance-{guidance}",
                     toaster_guidance=guidance,
                 )
-                # Issue #250: withheld from the change, never delivered.
-                _assert_withheld_not_delivered(self, result, self.planted)
+                # Check 1 still fails the whole review (#250 / #251 review).
+                _assert_whole_review_fails_closed(self, result, self.planted)
 
     def test_a_real_guidance_block_is_still_exempt(self):
         """The bound must not cost the exemption its purpose: guidance long

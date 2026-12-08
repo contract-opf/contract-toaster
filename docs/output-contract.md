@@ -1374,7 +1374,10 @@ checks above are otherwise unchanged.
    withheld (`critic_withheld`), and its internal note says so
    (`redline_generate.WITHHELD_CRITIC_VERSION_NOTE`). The rest of the review is delivered.
 
-**What still fails the whole review closed** (`run_leakage_gate`, unchanged): the verdict summary;
+**What still fails the whole review closed** (`run_leakage_gate`, unchanged): a system-prompt
+(check 1) hit anywhere, including in one issue's field or edit — an echo of our own instructions is
+the signature of a prompt injection, which taints the review's other edits, so it is never dropped
+per change (#251 review); the verdict summary;
 every critic-stated override, disposition, rationale objection and contested replacement on the
 critic's side; a computed override's `reason` and `section_ref`; and any field this step could not
 tie to one issue. The cover note is scanned on its own route and is untouched. Short text stays exempt

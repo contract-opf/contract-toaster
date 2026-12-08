@@ -3889,7 +3889,9 @@ def drop_leaking_changes(
     that key has its matching fields emptied.
 
     What is NOT droppable, and still fails the whole review closed through
-    `run_leakage_gate`, unchanged: the verdict summary; every critic-stated
+    `run_leakage_gate`, unchanged: any check-1 (system-prompt) hit, which is
+    an injection signal that taints the other edits (#251 review); the
+    verdict summary; every critic-stated
     override and every disposition, rationale objection and contested
     replacement (the critic's own reasoning, which names no delivered change
     this function can drop alone); a computed override's `reason` and
@@ -3914,9 +3916,17 @@ def drop_leaking_changes(
         key = issue.get("issue_key")
         findings = _issue_field_findings(issue, scanner, current_counterparty_name)
         findings += _edit_findings(edits.get(key, []), key, scanner, current_counterparty_name)
-        if not findings or not isinstance(key, str):
+        if (
+            not findings
+            or not isinstance(key, str)
+            or any(f.category == CATEGORY_SYSTEM_PROMPT for f in findings)
+        ):
             # An issue with no key cannot be tied to its edits; it is left
-            # to the gate, which fails the review closed if it leaks.
+            # to the gate, which fails the review closed if it leaks. So is a
+            # check-1 hit (#251 review): an echo of our own instructions is
+            # the signature of a prompt injection, which taints the review's
+            # other edits too, so it is never withheld per change -- the
+            # whole review fails closed, as before #250.
             new_issues.append(issue)
             continue
         dropped[key] = findings

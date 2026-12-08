@@ -493,8 +493,10 @@ channels or rulesets:
   withholds each issue whose fields or edits still match: its edits are rolled back, the matching
   fields emptied, and it stays as a flag listed in `analysis_report.changes_not_applied` as
   `leakage_withheld` (the console's refused-edits note counts it). The rest of the review is
-  delivered. The verdict summary, the critic's own reasoning records and anything not tied to one
-  issue still fail the whole review closed at the gate, which is unchanged.
+  delivered. A system-prompt (check 1) hit, the verdict summary, the critic's own reasoning records
+  and anything not tied to one issue still fail the whole review closed at the gate, which is
+  unchanged: an echo of our own instructions signals a prompt injection, which taints the other
+  edits (#251 review).
 
 The full rules are in [docs/output-contract.md → The leak check runs early and fails softly](docs/output-contract.md#the-leak-check-runs-early-and-fails-softly-owner-decision-2026-12-07-issue-250).
 
