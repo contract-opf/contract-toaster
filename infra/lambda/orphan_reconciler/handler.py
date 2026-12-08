@@ -35,8 +35,11 @@ Environment variables:
                                submission is considered stale (default 120)
 """
 
+import json
+import logging
 import os
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import boto3
@@ -48,6 +51,45 @@ SEMAPHORE_TABLE = os.environ.get("SEMAPHORE_TABLE", "")
 DAILY_SPEND_TABLE = os.environ.get("DAILY_SPEND_TABLE", "")
 STATE_MACHINE_ARN = os.environ.get("STATE_MACHINE_ARN", "")
 STALE_PENDING_THRESHOLD_SECONDS = int(os.environ.get("STALE_PENDING_THRESHOLD_SECONDS", "120"))
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+# ---------------------------------------------------------------------------
+# Per-run scan caps (issue #229).
+#
+# DynamoDB applies a FilterExpression AFTER reading up to 1 MB, so one scan()
+# call only ever sees the first page; orphans past it were silently invisible.
+# Both reconcile scans now follow LastEvaluatedKey, bounded per run so the
+# Lambda stays inside its timeout, and RESUME where the previous run stopped.
+#
+# Bounds (whichever fires first stops that scan):
+#   * time: SCAN_TIME_BUDGET_SECONDS per table, checked before EVERY item (a
+#     page of `reviews` can hold ~1,000 rows, each costing a describe_execution
+#     call, so a between-pages check alone could overrun the Lambda timeout).
+#     pipeline-stack.ts sets the function timeout to 2 minutes (120 s); the two
+#     scans run back to back at 45 s each = 90 s, leaving 30 s for the one
+#     in-flight item at the stop (a describe_execution plus its writes), the
+#     page read that precedes it, the cursor write and the cold start.
+#   * pages: MAX_SCAN_PAGES pages read per run, for tables whose pages are
+#     quick to filter.
+# A stop logs a WARNING "orphan_reconciler scan cap reached: cap=pages|time ..."
+# naming the condition that fired.
+#
+# Resume cursor: terminal rows never leave these tables, so a scan that always
+# restarted at the front would re-read the same first pages every run and never
+# reach a row beyond the cap. Instead each run stores the scan's resume key in
+# a checkpoint item (_CURSOR_KEY_PREFIX + table label) in the existing
+# semaphore table, which this function already reads and writes (no new
+# grant). The key is the last fully processed item's primary key on a time
+# stop, or the last completed page's LastEvaluatedKey on a page-cap stop; the
+# next run passes it as ExclusiveStartKey. When a scan reaches the end of the
+# table the checkpoint is deleted, so the following run wraps to the start.
+# If the checkpoint cannot be read or written the run logs it and scans from
+# the start: still correct, only no longer guaranteed to reach the tail.
+MAX_SCAN_PAGES = int(os.environ.get("RECONCILER_MAX_SCAN_PAGES", "25"))
+SCAN_TIME_BUDGET_SECONDS = float(os.environ.get("RECONCILER_SCAN_TIME_BUDGET_SECONDS", "45"))
+_CURSOR_KEY_PREFIX = "orphan-reconciler-cursor#"
 
 # ---------------------------------------------------------------------------
 # Cost-model constants (issue #189 fix) -- MIRROR of backend/src/reviews.py
@@ -328,18 +370,120 @@ def _ensure_execution_started(submission: dict[str, Any]) -> str:
     return arn
 
 
+def _now() -> float:
+    return time.monotonic()
+
+
+def _load_cursor(label: str) -> dict[str, Any] | None:
+    """The saved ExclusiveStartKey for this table's scan, or None (start at the front)."""
+    if not SEMAPHORE_TABLE:
+        return None
+    try:
+        item = (
+            _ddb()
+            .Table(SEMAPHORE_TABLE)
+            .get_item(Key={"lock_name": _CURSOR_KEY_PREFIX + label})
+            .get("Item")
+        )
+        raw = item.get("cursor") if item else None
+        loaded = json.loads(raw) if isinstance(raw, str) else None
+        return loaded if isinstance(loaded, dict) and loaded else None
+    except (ClientError, ValueError):
+        logger.warning("orphan_reconciler cursor unreadable: table=%s; scanning from start", label)
+        return None
+
+
+def _save_cursor(label: str, key: dict[str, Any] | None) -> None:
+    """Persist the resume key, or clear the checkpoint when `key` is None (wrap)."""
+    if not SEMAPHORE_TABLE:
+        return
+    table = _ddb().Table(SEMAPHORE_TABLE)
+    try:
+        if key is None:
+            table.delete_item(Key={"lock_name": _CURSOR_KEY_PREFIX + label})
+        else:
+            table.put_item(
+                Item={
+                    "lock_name": _CURSOR_KEY_PREFIX + label,
+                    "cursor": json.dumps(key, sort_keys=True),
+                    "updated_at": str(int(time.time())),
+                }
+            )
+    except ClientError:
+        logger.warning("orphan_reconciler cursor not saved: table=%s", label)
+
+
+def _scan_items(
+    table: Any, label: str, key_attrs: tuple[str, ...], **scan_kwargs: Any
+) -> Iterator[dict[str, Any]]:
+    """Yield matching items, following LastEvaluatedKey, resuming from the saved
+    cursor, bounded per run by MAX_SCAN_PAGES and SCAN_TIME_BUDGET_SECONDS.
+
+    A lazy generator: the code after `yield` runs once the consumer has fully
+    processed the item, so `last_done` is always an item that is finished and
+    the time budget covers the consumer's work. On a stop it saves the resume
+    cursor and logs which condition fired; on reaching the end of the table it
+    clears the cursor so the next run starts again from the front."""
+    started = _now()
+    start_key = _load_cursor(label)
+    resume_from = start_key
+    pages = 0
+    last_done: dict[str, Any] | None = None
+
+    def stop(reason: str, key: dict[str, Any] | None) -> None:
+        _save_cursor(label, key)
+        logger.warning(
+            "orphan_reconciler scan cap reached: cap=%s table=%s pages=%d elapsed_s=%.1f "
+            "max_pages=%d budget_s=%.0f; resuming from a saved cursor next run",
+            reason,
+            label,
+            pages,
+            _now() - started,
+            MAX_SCAN_PAGES,
+            SCAN_TIME_BUDGET_SECONDS,
+        )
+
+    while True:
+        kwargs = dict(scan_kwargs)
+        if start_key is not None:
+            kwargs["ExclusiveStartKey"] = start_key
+        resp = table.scan(**kwargs)
+        pages += 1
+        for item in resp.get("Items", []):
+            if _now() - started >= SCAN_TIME_BUDGET_SECONDS:
+                stop("time", last_done or resume_from)
+                return
+            yield item
+            last_done = {k: item[k] for k in key_attrs}
+        start_key = resp.get("LastEvaluatedKey")
+        if not start_key:
+            _save_cursor(label, None)
+            return
+        # The whole page is done: its LastEvaluatedKey is the furthest safe cursor.
+        last_done = None
+        resume_from = start_key
+        if pages >= MAX_SCAN_PAGES:
+            stop("pages", start_key)
+            return
+        if _now() - started >= SCAN_TIME_BUDGET_SECONDS:
+            stop("time", start_key)
+            return
+
+
 def _reconcile_arnless_submissions() -> list[str]:
     """Re-drive 'ensure execution started' for stale ARN-less submissions."""
     table = _ddb().Table(REVIEW_SUBMISSIONS_TABLE)
     now = int(time.time())
     redriven: list[str] = []
 
-    # Scan is acceptable here: this table is small (one row per submission
-    # attempt) and the reconciler runs on a short schedule, not per-request.
-    resp = table.scan(
+    # Scan is acceptable here (one row per submission attempt, short schedule,
+    # not per-request) but it MUST page: see _scan_items and issue #229.
+    for submission in _scan_items(
+        table,
+        "review_submissions",
+        ("idempotency_key",),
         FilterExpression="attribute_not_exists(execution_arn)",
-    )
-    for submission in resp.get("Items", []):
+    ):
         created_at = int(submission.get("created_at", now))
         age_seconds = now - created_at
         if age_seconds < STALE_PENDING_THRESHOLD_SECONDS:
@@ -368,12 +512,14 @@ def _reconcile_dead_executions() -> list[str]:
     reviews_table = _ddb().Table(REVIEWS_TABLE)
     resolved: list[str] = []
 
-    resp = reviews_table.scan(
+    for review in _scan_items(
+        reviews_table,
+        "reviews",
+        ("review_id",),
         FilterExpression="#status IN (:pending, :running) AND attribute_exists(execution_arn)",
         ExpressionAttributeNames={"#status": "status"},
         ExpressionAttributeValues={":pending": "PENDING", ":running": "RUNNING"},
-    )
-    for review in resp.get("Items", []):
+    ):
         review_id = review["review_id"]
         execution_arn = review["execution_arn"]
         try:
