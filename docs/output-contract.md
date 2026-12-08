@@ -1426,8 +1426,10 @@ any gram whose whole text is under 40 characters, the category-4 minimum
 usual, but it is not a gram, because ordinary contract language as a forbidden
 phrase would fail nearly every review as `leakage_detected` while its appearing
 in output reveals almost nothing. It is dropped, not blocked, and never
-silently: `ConfidentialCorpus.unguarded_short_rules` lists each one by rule id or
-document path (never its text), the playbook upload and create routes return
+silently: `ConfidentialCorpus.unguarded_short_rules` lists each one at its own
+document location, by rule id or entry id and field (for example
+`floor.invariants[payment-terms].statement`; never its text, and never merged
+with another dropped text), the playbook upload and create routes return
 that list as `unguarded_short_rules`, and the Playbooks tab shows it. A rule of
 40 characters or more is unchanged and still blocks. Check 1 already had the
 same 40-character floor; check 3 (counterparty names, precedent ids and aliases)

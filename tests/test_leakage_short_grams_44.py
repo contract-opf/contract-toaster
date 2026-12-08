@@ -200,6 +200,57 @@ class TestTheReport(unittest.TestCase):
         self.assertEqual(before, [])
 
 
+class TestEveryDroppedTextHasItsOwnLocator(unittest.TestCase):
+    """The report is one entry per dropped text at its own location, never
+    one entry per label: twelve dropped texts are twelve entries."""
+
+    def _doc_with_short_precedent_texts(self) -> tuple[dict[str, Any], int]:
+        doc = json.loads(OPF_FIXTURE_PATH.read_text(encoding="utf-8"))
+        count = 0
+        for clause in doc["digest"]["clauses"]:
+            for key in ("signed_variants", "refused_asks", "changed_openings"):
+                for entry in clause[key]:
+                    if "text" in entry:
+                        count += 1
+                        entry["text"] = f"short text {count}"
+        return doc, count
+
+    def test_each_short_precedent_text_is_its_own_entry_with_a_clause_pointer(self):
+        doc, count = self._doc_with_short_precedent_texts()
+        self.assertGreaterEqual(count, 6, "the fixture must give several digest texts")
+        corpus = leakage_scan.ConfidentialCorpus.from_opf_document(doc)
+        digest = [
+            r.locator
+            for r in corpus.unguarded_short_rules
+            if r.locator.startswith("digest.clauses[")
+        ]
+        self.assertEqual(len(digest), count)
+        self.assertEqual(len(set(digest)), count, "no two dropped texts share an entry")
+        self.assertIn("digest.clauses[clause.indemnification].refused_asks[0].text", digest)
+        self.assertNotIn("opf.document-text", {r.locator for r in corpus.unguarded_short_rules})
+
+    def test_the_same_short_text_in_two_places_is_two_entries(self):
+        doc = json.loads(OPF_FIXTURE_PATH.read_text(encoding="utf-8"))
+        first, second = doc["digest"]["clauses"][0], doc["digest"]["clauses"][2]
+        first["refused_asks"][0]["text"] = "same short ask"
+        second["changed_openings"][0]["text"] = "same short ask"
+        corpus = leakage_scan.ConfidentialCorpus.from_opf_document(doc)
+        locators = [r.locator for r in corpus.unguarded_short_rules]
+        self.assertIn(f"digest.clauses[{first['id']}].refused_asks[0].text", locators)
+        self.assertIn(f"digest.clauses[{second['id']}].changed_openings[0].text", locators)
+
+    def test_an_evidence_precedent_text_is_pointed_at_by_precedent_id(self):
+        doc = json.loads(OPF_FIXTURE_PATH.read_text(encoding="utf-8"))
+        record = doc["evidence"]["precedent"][0]
+        record["signed_text"]["text"] = "short signed"
+        record["standard"] = False
+        corpus = leakage_scan.ConfidentialCorpus.from_opf_document(doc)
+        self.assertIn(
+            f"evidence.precedent[{record['id']}].signed_text.text",
+            [r.locator for r in corpus.unguarded_short_rules],
+        )
+
+
 class TestUploadRouteWarnsTheAdmin(PlaybookUploadTestBase):
     def test_upload_response_lists_the_short_rule_and_still_loads_it(self):
         content = json.dumps(_short_rule_doc()).encode("utf-8")
@@ -209,7 +260,10 @@ class TestUploadRouteWarnsTheAdmin(PlaybookUploadTestBase):
         rules = body["unguarded_short_rules"]
         self.assertEqual(
             [r["rule"] for r in rules],
-            [f"floor.invariants[{SHORT_INVARIANT_ID}].statement"],
+            [
+                f"floor.invariants[{SHORT_INVARIANT_ID}].statement",
+                f"manifest.hard_rules[{SHORT_INVARIANT_ID}].statement",
+            ],
         )
         self.assertNotIn(SHORT_STATEMENT, json.dumps(rules))
         self.assertIsNotNone(self._row(PLAYBOOK_ID, "1.0.0"), "the playbook must load")
@@ -228,7 +282,7 @@ class TestUploadRouteWarnsTheAdmin(PlaybookUploadTestBase):
             data={"version": "1.0.0"},
         )
         self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertEqual(len(resp.json()["unguarded_short_rules"]), 1)
+        self.assertEqual(len(resp.json()["unguarded_short_rules"]), 2)
 
 
 if __name__ == "__main__":

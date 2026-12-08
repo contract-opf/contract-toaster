@@ -1857,39 +1857,73 @@ def _is_short_gram(gram: str) -> bool:
     return len(gram.strip()) < _MIN_PRECEDENT_SPAN_CHARS
 
 
-def _opf_short_gram_locators(
+# Keys whose string value is wording the corpus can hold as a gram.
+_GRAM_TEXT_KEYS = frozenset(
+    {
+        "text",
+        "statement",
+        "rationale",
+        "signed",
+        "opening",
+        "fallback_language",
+        "system_prompt",
+    }
+)
+_POINTER_ID_KEYS = ("id", "rule_id", "precedent_id", "clause_id", "taxonomy_id")
+_PLAIN_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _opf_short_text_locators(
     opf_doc: dict[str, Any], overrides: dict[str, Any] | None
-) -> dict[str, str]:
-    """`_normalize`d gram text -> where it lives, for the sources that carry
-    an id or a stable path. First writer wins. Anything not listed here is
-    reported under a coarse label by the caller."""
-    locators: dict[str, str] = {}
+) -> dict[str, list[str]]:
+    """`_normalize`d short text -> every document pointer that carries it
+    (issue #44). One pointer per occurrence, never merged: a rule id or an
+    entry id stands in for a list index where the item has one
+    (`floor.invariants[payment-terms].statement`,
+    `dossiers.clause.assignment.excerpts[prec.07e4...].signed`). Only texts
+    under the minimum are recorded, so this stays cheap on a large document.
+    The pointer holds ids and field names, never wording."""
+    found: dict[str, list[str]] = {}
 
-    def _add(text: Any, locator: str) -> None:
-        if isinstance(text, str) and text.strip():
-            locators.setdefault(_normalize(text), locator)
+    def _record(text: str, pointer: str) -> None:
+        if not _is_short_gram(text):
+            return
+        pointers = found.setdefault(_normalize(text), [])
+        if pointer not in pointers:
+            pointers.append(pointer)
 
+    def _walk(node: Any, pointer: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if not isinstance(key, str):
+                    continue
+                child = f"{pointer}.{key}" if _PLAIN_KEY.match(key) else f"{pointer}[{key}]"
+                if isinstance(value, str):
+                    if key in _GRAM_TEXT_KEYS and value.strip():
+                        _record(value, child.lstrip("."))
+                else:
+                    _walk(value, child)
+        elif isinstance(node, list):
+            for index, item in enumerate(node):
+                ident = None
+                if isinstance(item, dict):
+                    ident = next(
+                        (
+                            item[k]
+                            for k in _POINTER_ID_KEYS
+                            if isinstance(item.get(k), str) and item[k]
+                        ),
+                        None,
+                    )
+                _walk(item, f"{pointer}[{ident if ident is not None else index}]")
+
+    _walk(opf_doc, "")
+    if overrides:
+        _walk({"overrides": overrides}, "")
     posture_prose, _source = review_knowledge._posture_prose(opf_doc, overrides)
-    _add(posture_prose, "posture.system_prompt")
-    for index, invariant in enumerate(opf_prompt.resolve_floor_invariants(opf_doc, overrides)):
-        if not isinstance(invariant, dict):
-            continue
-        ident = invariant.get("id")
-        base = f"floor.invariants[{ident if isinstance(ident, str) and ident else index}]"
-        _add(invariant.get("statement"), f"{base}.statement")
-        _add(invariant.get("rationale"), f"{base}.rationale")
-    manifest_statements, manifest_fallbacks = _opf_manifest_texts(opf_doc)
-    for text in manifest_statements:
-        _add(text, "manifest.rules.statement")
-    for text in manifest_fallbacks:
-        _add(text, "manifest.rules.fallback_language")
-    for text in _opf_standard_texts(opf_doc):
-        _add(text, "digest.clauses.our_standard")
-    for text in _opf_digest_precedent_texts(opf_doc):
-        _add(text, "digest.clauses.precedent_text")
-    for text in _opf_evidence_precedent_texts(opf_doc):
-        _add(text, "evidence.precedent.text")
-    return locators
+    if isinstance(posture_prose, str) and posture_prose.strip():
+        _record(posture_prose, "posture.system_prompt")
+    return found
 
 
 def _unguarded_short_rules(
@@ -1897,23 +1931,28 @@ def _unguarded_short_rules(
     *,
     check: str,
     vocabulary: set[str],
-    locators: dict[str, str],
+    locators: dict[str, list[str]],
     seen: set[tuple[str, str]],
 ) -> list[UnguardedShortRule]:
-    """The short grams of one corpus list, as reportable rules. A gram that
-    is only the document's own public clause vocabulary (#616) is a label,
-    not a rule, and is not reported; the rest, including a one-word gram the
-    #616 rule also drops, is a rule the admin should know is unguarded."""
+    """The short grams of one corpus list, as reportable rules: one entry per
+    document location of each short gram, never collapsed (issue #44). A gram
+    that is only the document's own public clause vocabulary (#616) is a
+    label, not a rule, and is not reported; the rest, including a one-word
+    gram the #616 rule also drops, is a rule the admin should know is
+    unguarded. A gram whose location cannot be found (a derived rendering,
+    such as an aliased rationale) is listed under `opf.document-text[n]`, one
+    entry per gram, so it is still never hidden."""
     out: list[UnguardedShortRule] = []
     for gram in grams:
         norm = _normalize(gram or "")
         if not norm or norm in vocabulary or not _is_short_gram(gram):
             continue
-        locator = locators.get(norm, "opf.document-text")
-        if (locator, check) in seen:
-            continue
-        seen.add((locator, check))
-        out.append(UnguardedShortRule(locator=locator, check=check, length=len(gram.strip())))
+        pointers = locators.get(norm) or [f"opf.document-text[{len(seen)}]"]
+        for pointer in pointers:
+            if (pointer, check) in seen:
+                continue
+            seen.add((pointer, check))
+            out.append(UnguardedShortRule(locator=pointer, check=check, length=len(gram.strip())))
     return out
 
 
@@ -2325,7 +2364,7 @@ class ConfidentialCorpus:
         # so the admin sees which rules are unguarded. Applied after the #616
         # filter on the same lists; longer wording is untouched. The check-1
         # exemption above keeps the UNFILTERED lists, as for #616.
-        short_locators = _opf_short_gram_locators(opf_doc, overrides)
+        short_locators = _opf_short_text_locators(opf_doc, overrides)
         seen_short: set[tuple[str, str]] = set()
         unguarded = _unguarded_short_rules(
             playbook_ngrams,

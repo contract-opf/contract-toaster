@@ -283,24 +283,36 @@ const LEGACY_V1_NOTICE =
 // gate's minimum gram length loads and is used as usual, but it is not a
 // forbidden phrase (a phrase like "net 30" would otherwise fail nearly every
 // review). The upload routes list those rules by id/path in
-// `unguarded_short_rules`; this reads that list. Only identifiers that look
-// like identifiers are shown, and the copy is this file's own: the rule's text
-// is never sent, so there is none to render.
-const UNGUARDED_ID_PATTERN = /^[A-Za-z0-9_.\-[\]:]{1,120}$/;
+// `unguarded_short_rules`; this reads that list. Rule ids are free strings (an
+// OPF Floor invariant id can be "payment terms"), so EVERY entry is shown as
+// text, which React escapes; none is filtered by shape. The list is capped
+// only for length, and what the cap leaves out is counted, never hidden. The
+// copy is this file's own: the rule's text is never sent, so there is none to
+// render.
+const UNGUARDED_SHOWN_MAX = 25;
 
 function unguardedShortRulesNotice(body: unknown): string | null {
   if (typeof body !== 'object' || body === null) return null;
   const rules = (body as { unguarded_short_rules?: unknown }).unguarded_short_rules;
-  if (!Array.isArray(rules)) return null;
+  if (!Array.isArray(rules) || rules.length === 0) return null;
   const ids: string[] = [];
+  let unnamed = 0;
   for (const rule of rules) {
     const id = typeof rule === 'object' && rule !== null ? (rule as { rule?: unknown }).rule : null;
-    if (typeof id === 'string' && UNGUARDED_ID_PATTERN.test(id) && !ids.includes(id)) {
+    if (typeof id !== 'string' || id === '') {
+      unnamed += 1;
+    } else if (!ids.includes(id)) {
       ids.push(id);
     }
   }
-  if (ids.length === 0) return null;
-  return `Short rules are not guarded against leakage: ${ids.join(', ')}. Each is under 40 characters, so the playbook loads and reviews use it as usual, but the review does not block output that contains its wording. Longer rules stay guarded.`;
+  const shown = ids.slice(0, UNGUARDED_SHOWN_MAX);
+  const further = ids.length - shown.length + unnamed;
+  const listed = shown.length > 0 ? `: ${shown.join('; ')}` : '';
+  const more =
+    further > 0
+      ? ` ${further.toString()} further short rule${further === 1 ? '' : 's'} not shown.`
+      : '';
+  return `Short rules are not guarded against leakage${listed}.${more} Each is under 40 characters, so the playbook loads and reviews use it as usual, but the review does not block output that contains its wording. Longer rules stay guarded.`;
 }
 
 export interface PlaybookVersionRow {
