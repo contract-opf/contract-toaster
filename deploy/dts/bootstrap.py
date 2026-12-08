@@ -431,6 +431,36 @@ def seed_shipped_playbook() -> None:
         print(f"  shipped playbook {playbook_id!r} not installed ({result['reason']})")
 
 
+def rebuild_playbook_catalog_118() -> None:
+    """One-time convergence for issue #118: seed the catalog record
+    `GET /api/playbooks` now reads in a single `GetItem`.
+
+    Every writer maintains that record from here on, but a deployment that
+    already held playbooks when this change shipped has none, so its DB-created
+    playbooks would be missing from the review dial until something touched
+    each one. `playbook_versions.rebuild_playbook_catalog` rebuilds the whole
+    record from the source rows (the one scan of `playbook_versions` left, run
+    here and never from a request). Idempotent and cheap on every
+    `docker compose up`; it also repairs any drift.
+    """
+    try:
+        result = playbook_versions.rebuild_playbook_catalog(
+            _ddb_resource(), playbook_registry.list_playbook_ids()
+        )
+    except Exception as exc:
+        # NON-FATAL: the backend waits on this bootstrap completing, and the
+        # catalog record is a read-optimisation, not a precondition for serving.
+        # Without it the review dial lists only registry playbooks until a rebuild
+        # succeeds, which `read_catalog_record` also logs as a warning.
+        print(
+            "  ERROR: playbook catalog record NOT rebuilt "
+            f"({type(exc).__name__}: {exc}); continuing. DB-created playbooks will "
+            "not be listed until `python3 scripts/rebuild_playbook_catalog.py` succeeds."
+        )
+        return
+    print(f"  playbook catalog record rebuilt ({result['playbooks']} playbook(s))")
+
+
 def backfill_activated_at_462() -> None:
     """One-time convergence for issue #462: stamp a durable `activated_at`
     fact onto any `playbook_versions` row written before that attribute
@@ -499,8 +529,7 @@ def backfill_activated_at_462() -> None:
 
     if stamped:
         print(
-            f"  backfilled activated_at onto {stamped} legacy playbook_versions "
-            "row(s) (issue #462)"
+            f"  backfilled activated_at onto {stamped} legacy playbook_versions row(s) (issue #462)"
         )
 
 
@@ -566,6 +595,7 @@ def main() -> int:
     seed_users_and_playbook()
     seed_shipped_playbook()
     backfill_activated_at_462()
+    rebuild_playbook_catalog_118()
     print("Docker Compose bootstrap: done.")
     return 0
 

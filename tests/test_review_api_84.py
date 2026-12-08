@@ -180,7 +180,7 @@ class FakeTable:
         self.key_name = key_name
         self.items: dict[str, dict] = {}
 
-    def get_item(self, Key):
+    def get_item(self, Key, ConsistentRead=False):  # noqa: ARG002, N803 - boto3 kwarg shape
         key = Key[self.key_name]
         item = self.items.get(key)
         return {"Item": item} if item else {}

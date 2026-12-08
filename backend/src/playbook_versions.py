@@ -113,14 +113,26 @@ including why it is deliberately never called from `record_playbook_
 version_upload` or `activate_playbook_version` themselves -- either would
 turn Gate 7 into a rubber stamp.
 
-## Catalog union (`list_all_version_playbook_ids`)
+## Catalog record (`read_catalog_record` / `refresh_catalog_entry`)
 
 Issue #485/#490: a playbook created purely through `POST /api/admin/
 playbooks` has no `playbooks/registry.json` entry at all (that file is
-baked into the image). `list_all_version_playbook_ids` is the read
+baked into the image). `read_catalog_record` is the read
 `review_routes._load_playbook_catalog` unions with the registry so a
 DB-created playbook_id becomes a selectable contract type without an image
 rebuild.
+
+Issue #118: that union used to be a full scan of `playbook_versions` plus
+three reads per playbook, on every `GET /api/playbooks`. It is now ONE
+`GetItem`: a single catalog record in the existing `playbooks` table
+(`playbook_id = "__catalog__"`, one top-level `pb#<playbook_id>` attribute per
+playbook). Every writer that changes what the catalog shows (upload,
+activate, rollback, notes edit, rename, remove, the active-hash write, the
+bare `scripts/seed_active_bundle.py`) calls `refresh_catalog_entry` AFTER its
+own write; the entry is recomputed from the source rows, so the refresh is
+idempotent and a lost one is healed by the next write to that playbook or by
+`rebuild_playbook_catalog` (the one-time, offline backfill, which is the only
+scan left and is not reachable from a request).
 
 ## De-branding
 
@@ -138,17 +150,22 @@ Environment variables:
                              SK: timestamp#event_id) — same table and shape
                              as backend/src/users.py / backend/src/retention.py
   PLAYBOOKS_TABLE            — playbooks table name (PK: playbook_id only),
-                             consumed only by `activate_release_bundle`
-                             (issue #242) to write `active_release_bundle_hash`
+                             written by `activate_release_bundle`
+                             (issue #242) for `active_release_bundle_hash`
                              — the same table backend/src/reviews.py's
-                             `resolve_active_release_bundle_hash` reads.
+                             `resolve_active_release_bundle_hash` reads —
+                             and home of the one catalog record (#118).
 """
 
+import logging
 import os
 import time
+from collections.abc import Iterable
 from typing import Any
 
 from boto3.dynamodb.conditions import Key
+
+logger = logging.getLogger(__name__)
 
 try:  # production runs `src.main`; tests put backend/src on sys.path
     from src import audit_log
@@ -193,6 +210,10 @@ class PlaybookVersionGate7MismatchError(Exception):
     playbook-governance.md "Gate 7 (approved hashes match the artifacts
     being promoted)", this means the bytes changed after approval (or were
     never approved) and the bundle cannot be activated."""
+
+
+class PlaybookVersionNotesTooLongError(ValueError):
+    """A version note longer than `MAX_NOTES_CHARS`."""
 
 
 class PlaybookVersionApprovalMismatchError(Exception):
@@ -326,6 +347,7 @@ def record_playbook_version_upload(
             "version identifier)"
         ) from exc
 
+    refresh_catalog_entry(playbook_id, dynamodb_resource)
     return item
 
 
@@ -342,6 +364,8 @@ def _get_version_item(
 def _find_active_item(
     playbook_id: str,
     dynamodb_resource: Any,
+    *,
+    consistent: bool = False,
 ) -> dict[str, Any] | None:
     """Return the currently `active` row for `playbook_id`, or None.
 
@@ -351,7 +375,10 @@ def _find_active_item(
     `status == "active"`.
     """
     table = _playbook_versions_table(dynamodb_resource)
-    resp = table.query(KeyConditionExpression=Key("playbook_id").eq(playbook_id))
+    kwargs: dict[str, Any] = {"KeyConditionExpression": Key("playbook_id").eq(playbook_id)}
+    if consistent:
+        kwargs["ConsistentRead"] = True
+    resp = table.query(**kwargs)
     for item in resp.get("Items", []):
         if item.get("status") == STATUS_ACTIVE:
             return item
@@ -361,6 +388,8 @@ def _find_active_item(
 def get_active_version_record(
     playbook_id: str,
     dynamodb_resource: Any,
+    *,
+    consistent: bool = False,
 ) -> dict[str, Any] | None:
     """Public read of the currently-active `playbook_versions` row for
     `playbook_id`, or None if nothing is active -- issue #479's runtime OPF
@@ -372,7 +401,7 @@ def get_active_version_record(
     `_find_active_item` -- same query, exposed outside this module for a
     caller that only needs to KNOW what is active, not mutate it.
     """
-    return _find_active_item(playbook_id, dynamodb_resource)
+    return _find_active_item(playbook_id, dynamodb_resource, consistent=consistent)
 
 
 def get_playbook_version_record(
@@ -477,6 +506,7 @@ def activate_playbook_version(
         ExpressionAttributeNames={"#status": "status"},
         ExpressionAttributeValues={":active": STATUS_ACTIVE, ":activated_at": activated_at},
     )
+    refresh_catalog_entry(playbook_id, dynamodb_resource)
 
     audit_log.write_audit_entry(
         dynamodb_resource=dynamodb_resource,
@@ -527,6 +557,7 @@ def _write_active_release_bundle_hash(
         UpdateExpression="SET active_release_bundle_hash = :h",
         ExpressionAttributeValues={":h": content_hash},
     )
+    refresh_catalog_entry(playbook_id, dynamodb_resource)
 
 
 def activate_release_bundle(
@@ -777,6 +808,7 @@ def rollback_playbook_version(
         ExpressionAttributeNames={"#status": "status"},
         ExpressionAttributeValues={":active": STATUS_ACTIVE},
     )
+    refresh_catalog_entry(playbook_id, dynamodb_resource)
 
     audit_log.write_audit_entry(
         dynamodb_resource=dynamodb_resource,
@@ -923,6 +955,10 @@ def update_playbook_version_notes(
 
     Returns the updated row.
     """
+    if len(notes) > MAX_NOTES_CHARS:
+        raise PlaybookVersionNotesTooLongError(
+            f"notes are limited to {MAX_NOTES_CHARS} characters (got {len(notes)})"
+        )
     target = _get_version_item(playbook_id, version, dynamodb_resource)
     if target is None:
         raise PlaybookVersionNotFoundError(
@@ -937,6 +973,7 @@ def update_playbook_version_notes(
         UpdateExpression="SET notes = :notes",
         ExpressionAttributeValues={":notes": notes},
     )
+    refresh_catalog_entry(playbook_id, dynamodb_resource)
 
     audit_log.write_audit_entry(
         dynamodb_resource=dynamodb_resource,
@@ -1040,6 +1077,7 @@ def rename_playbook(
         UpdateExpression="SET display_name = :d",
         ExpressionAttributeValues={":d": display_name},
     )
+    refresh_catalog_entry(playbook_id, dynamodb_resource)
 
     audit_log.write_audit_entry(
         dynamodb_resource=dynamodb_resource,
@@ -1099,6 +1137,7 @@ def remove_playbook(
         UpdateExpression="SET active_release_bundle_hash = :empty, removed = :true",
         ExpressionAttributeValues={":empty": "", ":true": True},
     )
+    refresh_catalog_entry(playbook_id, dynamodb_resource)
 
     audit_log.write_audit_entry(
         dynamodb_resource=dynamodb_resource,
@@ -1207,45 +1246,247 @@ def list_playbook_version_trail(
 
 
 # ---------------------------------------------------------------------------
-# Catalog union: DB-only playbook_ids (issue #485/#490).
+# Catalog record (issue #118; membership rule from issue #485/#490).
 #
 # `playbooks/registry.json` is baked into the image, so a playbook created
 # purely through `POST /api/admin/playbooks` (a brand-new playbook_id, no
-# registry entry at all) has no OTHER on-disk trace. This is the read
-# `review_routes._load_playbook_catalog` needs to find it anyway.
+# registry entry at all) has no OTHER on-disk trace. `GET /api/playbooks`
+# used to find it with a full scan of `playbook_versions` and then three
+# reads per playbook. It now reads ONE record.
+#
+# SHAPE: an item in the existing `playbooks` table,
+# `{"playbook_id": CATALOG_RECORD_ID, "pb#<playbook_id>": entry, ...}`. One
+# top-level attribute per playbook (not a nested map) so that writing one
+# playbook's entry is a plain `SET`/`REMOVE` that needs no read-modify-write
+# of the whole record and cannot clobber another playbook's entry. An entry:
+#
+#   has_versions  at least one `playbook_versions` row exists (catalog
+#                 MEMBERSHIP for a playbook the registry does not list)
+#   display_name  the admin rename, "" if never renamed
+#   removed       the admin tombstone
+#   active        the review pipeline resolves an active bundle for it
+#                 (`reviews._read_active_release_bundle_hash`)
+#   notes         the active version's admin notes, "" if none
+#
+# A playbook with none of those (a registry entry nobody has touched) has no
+# entry at all; the reader treats absence as "coming soon, unrenamed".
+#
+# SIZE: one item is capped at 400 KB by DynamoDB. An entry is a few hundred
+# bytes plus the active version's note, so the record has room for hundreds
+# of playbooks; a deployment near that is a new design, not a bigger item.
+#
+# CONSISTENCY: the version rows and the catalog record are written one after
+# the other (the version write is the commit; the catalog write follows it),
+# not in a TransactWriteItems, because the writers already make several
+# separate updates (retire the old active row, activate the new one, point
+# the resolver) and folding them into one transaction would change their
+# failure behaviour. The refresh recomputes the entry from the source rows
+# rather than applying a delta, so it is idempotent and order-independent;
+# a refresh that fails is logged and never fails the admin action that
+# triggered it, and `rebuild_playbook_catalog` repairs any drift.
 # ---------------------------------------------------------------------------
 
+#: The `playbooks` row that holds the catalog record. Not a possible playbook
+#: id: a real playbook is never keyed on a double-underscore sentinel.
+CATALOG_RECORD_ID = "__catalog__"
+#: How much of the active note an entry carries. The one shared catalog item is
+#: bounded by this, not by what an admin typed; a longer note is fetched on read.
+CATALOG_NOTES_PREVIEW_CHARS = 200
+#: The API's cap on a version's note (`PATCH .../notes` answers 422 above it).
+MAX_NOTES_CHARS = 4000
+_CATALOG_ATTR_PREFIX = "pb#"
 
-def list_all_version_playbook_ids(dynamodb_resource: Any) -> set[str]:
-    """Every DISTINCT playbook_id carrying at least one `playbook_versions`
-    row -- registered (`playbooks/registry.json`) or DB-created (issue
-    #485's `POST /api/admin/playbooks`) alike.
 
-    A full table scan: `playbook_versions` has no secondary index keyed by
-    playbook_id alone (its own key IS `(playbook_id, version)`), and this
-    table holds one row per uploaded version across every playbook this
-    deployment has ever seen -- small by the same reasoning `_find_active_
-    item`'s docstring already gives for a per-playbook query, just summed
-    across playbooks rather than scoped to one. Paginates via
-    `LastEvaluatedKey` rather than assuming a single `scan()` call returns
-    everything.
-    """
+def _catalog_attr(playbook_id: str) -> str:
+    return f"{_CATALOG_ATTR_PREFIX}{playbook_id}"
+
+
+def _all_version_items(playbook_id: str, dynamodb_resource: Any) -> list[dict[str, Any]]:
+    """Every `playbook_versions` row of ONE playbook (a Query, paginated,
+    strongly consistent: the caller stores what it learns)."""
     table = _playbook_versions_table(dynamodb_resource)
-    ids: set[str] = set()
-    # Project the one attribute this read needs. A scan pages on the volume
-    # of data it READS, so projecting `playbook_id` instead of whole version
-    # rows both cuts the read and makes a second page far less likely --
-    # `playbook_id` is not a DynamoDB reserved word, so it needs no
-    # ExpressionAttributeNames alias.
+    kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("playbook_id").eq(playbook_id),
+        "ConsistentRead": True,
+    }
+    items: list[dict[str, Any]] = []
+    while True:
+        resp = table.query(**kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            return items
+        kwargs["ExclusiveStartKey"] = last_key
+
+
+def _compute_catalog_entry(playbook_id: str, dynamodb_resource: Any) -> dict[str, Any]:
+    """The catalog entry for `playbook_id`, recomputed from the source rows
+    (`playbooks` row + `playbook_versions` rows).
+
+    Every read here is strongly consistent and a failed read RAISES: this
+    value is STORED, so a stale or failed read must never become the entry.
+    `refreshed_at` is taken BEFORE the first read, so of two concurrent
+    computations the one that started later has read at least as much.
+    """
+    refreshed_at = time.time_ns()
+    playbooks_table = dynamodb_resource.Table(os.environ["PLAYBOOKS_TABLE"])
+    resp = playbooks_table.get_item(Key={"playbook_id": playbook_id}, ConsistentRead=True)
+    row = resp.get("Item") or {}
+    items: list[dict[str, Any]] = []
+    if os.environ.get("PLAYBOOK_VERSIONS_TABLE"):
+        items = _all_version_items(playbook_id, dynamodb_resource)
+    active_item = next((i for i in items if i.get("status") == STATUS_ACTIVE), None)
+    # "Active" is what the review pipeline would actually resolve, not merely
+    # "a hash is set": `_read_active_release_bundle_hash` also refuses an
+    # invalid or divergent artifact, and the catalog has always said
+    # "coming soon" for those. Imported here, not at module scope: `reviews`
+    # imports this module lazily for the same cycle. `strict` makes its reads
+    # consistent and lets a throttle raise instead of reading as "inactive".
+    try:  # production runs `src.main`; tests put backend/src on sys.path
+        from src import reviews
+    except ImportError:  # pragma: no cover
+        import reviews  # type: ignore[no-redef]
+
+    notes = (active_item.get("notes") or "") if active_item else ""
+    return {
+        "has_versions": bool(items),
+        "display_name": row.get("display_name") or "",
+        "removed": bool(row.get("removed", False)),
+        "active": bool(
+            reviews._read_active_release_bundle_hash(playbook_id, dynamodb_resource, strict=True)
+        ),
+        # Only a short preview lives in the one shared item; the reader fetches
+        # the full note itself when `notes_truncated` says there is more.
+        "notes": notes[:CATALOG_NOTES_PREVIEW_CHARS],
+        "notes_truncated": len(notes) > CATALOG_NOTES_PREVIEW_CHARS,
+        "refreshed_at": refreshed_at,
+    }
+
+
+def refresh_catalog_entry(playbook_id: str, dynamodb_resource: Any) -> None:
+    """Recompute `playbook_id`'s entry in the catalog record and write it.
+
+    Called by every writer that changes what the catalog shows, AFTER that
+    writer's own write. Idempotent. Never raises (whatever the failure): the
+    admin action it follows has already committed, so a failure here is
+    logged (with the playbook id, never document text) and the PREVIOUS entry
+    is left as it was -- a failed or throttled read is never written as a
+    wrong entry. The next write to that playbook, or
+    `rebuild_playbook_catalog`, repairs it. A deployment that never configured
+    the playbooks table (the empty-shell targets and the tests that predate
+    the catalog) is left alone.
+
+    Concurrent refreshes of one playbook: the write is conditional on the
+    stored entry not being NEWER (`refreshed_at` is the nanosecond the
+    computation began), so a slow, older computation cannot overwrite a newer
+    one; it simply loses and is dropped.
+    """
+    if not os.environ.get("PLAYBOOKS_TABLE"):
+        return
+    try:
+        entry = _compute_catalog_entry(playbook_id, dynamodb_resource)
+        table = dynamodb_resource.Table(os.environ["PLAYBOOKS_TABLE"])
+        table.update_item(
+            Key={"playbook_id": CATALOG_RECORD_ID},
+            UpdateExpression="SET #e = :v",
+            ConditionExpression="attribute_not_exists(#e) OR #e.#r <= :r",
+            ExpressionAttributeNames={"#e": _catalog_attr(playbook_id), "#r": "refreshed_at"},
+            ExpressionAttributeValues={":v": entry, ":r": entry["refreshed_at"]},
+        )
+    except (
+        Exception
+    ) as exc:  # the admin write has committed; a failure here only means a stale entry
+        code = getattr(exc, "response", {}).get("Error", {}).get("Code")
+        if code == "ConditionalCheckFailedException":
+            return  # a newer computation already wrote; nothing to repair
+        logger.exception(
+            "CATALOG: could not refresh the catalog entry for playbook_id=%r; "
+            "run rebuild_playbook_catalog to repair it",
+            playbook_id,
+        )
+
+
+def read_catalog_record(dynamodb_resource: Any) -> dict[str, dict[str, Any]]:
+    """The whole catalog record as `{playbook_id: entry}` -- ONE `GetItem`,
+    no scan, no per-playbook read (issue #118). Strongly consistent, so an
+    admin who has just uploaded, activated or renamed sees it on the next
+    list. A deployment with no record yet (before the backfill has run, or
+    with no playbooks table) reads as empty and logs a WARNING: the
+    registry's own playbooks still show, as "coming soon", and DB-created
+    ones are missing, until `rebuild_playbook_catalog` seeds it. A read miss
+    never rebuilds: the rebuild is a scan and stays out of the request path.
+    """
+    if not os.environ.get("PLAYBOOKS_TABLE"):
+        return {}
+    table = dynamodb_resource.Table(os.environ["PLAYBOOKS_TABLE"])
+    item = table.get_item(Key={"playbook_id": CATALOG_RECORD_ID}, ConsistentRead=True).get("Item")
+    if not item:
+        logger.warning(
+            "CATALOG: no playbook catalog record exists; DB-created playbooks are not "
+            "listed and registry playbooks read as coming soon. Run "
+            "scripts/rebuild_playbook_catalog.py (RUNBOOK -> Seeding the playbook catalog record)."
+        )
+        return {}
+    return {
+        name[len(_CATALOG_ATTR_PREFIX) :]: dict(value)
+        for name, value in item.items()
+        if name.startswith(_CATALOG_ATTR_PREFIX) and isinstance(value, dict)
+    }
+
+
+def rebuild_playbook_catalog(
+    dynamodb_resource: Any,
+    registry_playbook_ids: Iterable[str] = (),
+) -> dict[str, Any]:
+    """OFFLINE / MAINTENANCE: rebuild the whole catalog record from the source
+    rows and replace it. The one-time backfill for a deployment that predates
+    the catalog record (run from `deploy/dts/bootstrap.py` and
+    `scripts/rebuild_playbook_catalog.py`), and the repair after any drift or
+    after an image promotion (a playbook's "active" depends on the image's
+    registry files).
+
+    This is the only full scan of `playbook_versions` left, and it is
+    deliberately unreachable from a request: it is in
+    `tests/test_no_live_path_scans_118.py`'s allowlist as maintenance, and
+    that gate fails if any module under `backend/src` calls it. The scan
+    projects the one attribute it needs and paginates via
+    `LastEvaluatedKey`.
+
+    `registry_playbook_ids` are the ids `playbooks/registry.json` lists: a
+    registry playbook can carry a rename, a tombstone or an active hash on its
+    `playbooks` row without ever having a version row, and only the caller
+    holds the registry. Replaces the record in one `PutItem`, so a stale
+    entry for a playbook that no longer exists disappears. Every entry is
+    small (notes are a preview), so the record stays far below DynamoDB's
+    400 KB item limit. Returns `{"playbooks": <entries written>}`.
+    """
+    versions_table = _playbook_versions_table(dynamodb_resource)
+    ids: set[str] = {pid for pid in registry_playbook_ids if pid}
     scan_kwargs: dict[str, Any] = {"ProjectionExpression": "playbook_id"}
     while True:
-        resp = table.scan(**scan_kwargs)
-        for item in resp.get("Items", []):
-            playbook_id = item.get("playbook_id")
-            if playbook_id:
-                ids.add(playbook_id)
+        resp = versions_table.scan(**scan_kwargs)
+        ids.update(i["playbook_id"] for i in resp.get("Items", []) if i.get("playbook_id"))
         last_key = resp.get("LastEvaluatedKey")
         if not last_key:
             break
         scan_kwargs["ExclusiveStartKey"] = last_key
-    return ids
+
+    record: dict[str, Any] = {"playbook_id": CATALOG_RECORD_ID}
+    for playbook_id in sorted(ids):
+        entry = _compute_catalog_entry(playbook_id, dynamodb_resource)
+        if _entry_is_meaningful(entry):
+            record[_catalog_attr(playbook_id)] = entry
+    dynamodb_resource.Table(os.environ["PLAYBOOKS_TABLE"]).put_item(Item=record)
+    return {"playbooks": len(record) - 1}
+
+
+def _entry_is_meaningful(entry: dict[str, Any]) -> bool:
+    """False for an entry that says nothing the catalog shows or filters on
+    (a registry playbook nobody has touched); the rebuild leaves it out."""
+    return bool(
+        entry["has_versions"]
+        or entry["display_name"]
+        or entry["removed"]
+        or entry["active"]
+        or entry["notes"]
+    )

@@ -307,6 +307,21 @@ class TestNotesBadBody(PlaybookVersionNotesTestBase):
         resp = self.client.patch(NOTES_PATH, json={"notes": 12345})
         self.assertEqual(resp.status_code, 400)
 
+    def test_a_note_over_the_cap_is_422_and_changes_nothing(self):
+        """Issue #118: notes are capped (4,000 characters) so the active note
+        can be shown on the catalog without an unbounded value anywhere."""
+        self._upload()
+        self._authenticate_as(ADMIN_SUB)
+        resp = self.client.patch(NOTES_PATH, json={"notes": "x" * 4001})
+        self.assertEqual(resp.status_code, 422)
+        row = self.versions_table.get_item(Key={"playbook_id": PLAYBOOK_ID, "version": "1.0.0"})[
+            "Item"
+        ]
+        self.assertEqual(row["notes"], "")
+        # exactly at the cap is accepted
+        resp = self.client.patch(NOTES_PATH, json={"notes": "x" * 4000})
+        self.assertEqual(resp.status_code, 200, resp.text)
+
 
 # -- (6) version content stays immutable -- only notes is mutable ------------
 

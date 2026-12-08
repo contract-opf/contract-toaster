@@ -1481,29 +1481,38 @@ def _catalog_playbook_entries(
     are returned rather than re-read by the caller so this costs the catalog
     no extra DynamoDB reads.
 
-    The `PLAYBOOK_VERSIONS_TABLE` guard mirrors
-    `pipeline_runner._load_opf_bundle_if_active`'s own, for the reason that
-    function documents: a deployment target that never configured the
-    upload flow (and every test fixture predating it) must read the registry
-    exactly as before rather than raise a KeyError on an env var it had no
-    reason to set. Where the table IS configured -- every AWS deployment --
-    this changes nothing.
+    Issue #118: membership, the rename, the tombstone, the active/coming-soon
+    status and the active note all come from ONE `GetItem` of the catalog
+    record `playbook_versions` maintains (`read_catalog_record`); the third
+    tuple element is that record's entry, shaped like the old overrides dict
+    plus `active` and `notes`. A deployment that never configured the
+    playbooks table reads the registry alone, exactly as before.
     """
     with open(registry_path, encoding="utf-8") as f:
         registry = json.load(f)
     entries = registry.get("playbooks", {})
-    all_ids = set(entries)
-    if os.environ.get("PLAYBOOK_VERSIONS_TABLE"):
-        all_ids |= playbook_versions.list_all_version_playbook_ids(dynamodb_resource)
+    # Issue #118: ONE GetItem of the maintained catalog record replaces the
+    # `playbook_versions` scan and the per-playbook reads that used to build
+    # this list. A playbook the registry does not list is a member iff its
+    # record says it has version rows.
+    record = playbook_versions.read_catalog_record(dynamodb_resource)
+    all_ids = set(entries) | {pid for pid, entry in record.items() if entry.get("has_versions")}
 
     rows: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for playbook_id in sorted(all_ids):
         raw = entries.get(playbook_id) or {}
         if raw.get("test_only"):
             continue
-        overrides = playbook_versions.get_playbook_overrides(playbook_id, dynamodb_resource)
-        if overrides["removed"]:
+        entry = record.get(playbook_id) or {}
+        if entry.get("removed"):
             continue
+        overrides = {
+            "display_name": entry.get("display_name") or None,
+            "removed": False,
+            "active": bool(entry.get("active")),
+            "notes": entry.get("notes") or "",
+            "notes_truncated": bool(entry.get("notes_truncated")),
+        }
         rows.append((playbook_id, raw, overrides))
     return rows
 
@@ -1547,13 +1556,18 @@ def _load_playbook_catalog(
     catalog: list[dict[str, Any]] = []
     for playbook_id, raw, overrides in _catalog_playbook_entries(registry_path, dynamodb_resource):
         display_name = overrides["display_name"] or raw.get("display_name") or playbook_id.upper()
-        active_hash = reviews._read_active_release_bundle_hash(playbook_id, dynamodb_resource)
         catalog.append(
             {
                 "playbook_id": playbook_id,
                 "display_name": display_name,
-                "status": "active" if active_hash else "coming_soon",
-                "notes": playbook_versions.get_active_version_notes(playbook_id, dynamodb_resource),
+                "status": "active" if overrides["active"] else "coming_soon",
+                # The record keeps only a preview of a long note; the full
+                # text is one Query for that playbook alone.
+                "notes": (
+                    playbook_versions.get_active_version_notes(playbook_id, dynamodb_resource)
+                    if overrides["notes_truncated"]
+                    else overrides["notes"]
+                ),
             }
         )
     return catalog

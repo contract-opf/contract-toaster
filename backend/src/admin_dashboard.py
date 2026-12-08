@@ -153,6 +153,15 @@ def _as_int(value: Any) -> int | None:
 SPEND_LEDGER_DEFAULT_DAYS = 30
 SPEND_LEDGER_MAX_DAYS = 90
 
+# DynamoDB's BatchGetItem accepts at most 100 keys per call; a window larger
+# than that (the endpoint clamps to 90 today, the helper does not rely on it)
+# is split. UnprocessedKeys are retried a bounded number of times with a short
+# exponential backoff, then the read FAILS rather than returning a ledger with
+# silently missing days.
+_BATCH_GET_MAX_KEYS = 100
+_BATCH_GET_MAX_ATTEMPTS = 5
+_BATCH_GET_BACKOFF_SECONDS = 0.05
+
 # ALLOWLIST for one day's ledger row. The daily-spend row is a counter row
 # and carries no substance today, but it is projected on the same rule as
 # every other row in this module so a field added to it tomorrow (a per-user
@@ -210,6 +219,44 @@ def _empty_spend_day(spend_date: str, fallback_cap_cents: int) -> dict[str, Any]
     return _spend_day_view({"spend_date": spend_date}, fallback_cap_cents)
 
 
+def _spend_window_keys(window: int, now: float) -> list[str]:
+    """The `spend_date` keys of the N UTC days ending today, newest first.
+    Plain epoch arithmetic is exact here because these are UTC days and UTC
+    has no DST shifts."""
+    return [time.strftime("%Y-%m-%d", time.gmtime(now - i * 86400)) for i in range(window)]
+
+
+def _batch_get_spend_rows(
+    dynamodb_resource: Any, table_name: str, spend_dates: list[str]
+) -> list[dict[str, Any]]:
+    """The `daily_spend` rows that exist for `spend_dates` -- `BatchGetItem`
+    over the requested keys (issue #118), never a scan of every day ever
+    written. A date with no row is simply absent from the result.
+
+    Splits into batches of `_BATCH_GET_MAX_KEYS` and re-submits whatever
+    DynamoDB reports back as `UnprocessedKeys` up to `_BATCH_GET_MAX_ATTEMPTS`
+    times; if keys are still unprocessed after that, raises 503 so a throttled
+    table is a visible, retryable error instead of a quietly short ledger.
+    """
+    rows: list[dict[str, Any]] = []
+    for start in range(0, len(spend_dates), _BATCH_GET_MAX_KEYS):
+        chunk = spend_dates[start : start + _BATCH_GET_MAX_KEYS]
+        pending: dict[str, Any] = {table_name: {"Keys": [{"spend_date": d} for d in chunk]}}
+        for attempt in range(_BATCH_GET_MAX_ATTEMPTS):
+            resp = dynamodb_resource.batch_get_item(RequestItems=pending)
+            rows.extend(resp.get("Responses", {}).get(table_name, []))
+            pending = resp.get("UnprocessedKeys") or {}
+            if not pending:
+                break
+            time.sleep(_BATCH_GET_BACKOFF_SECONDS * (2**attempt))
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The spend ledger is temporarily unavailable; try again.",
+            )
+    return rows
+
+
 def get_spend_ledger(
     caller_user_row: dict[str, Any],
     dynamodb_resource: Any,
@@ -229,11 +276,12 @@ def get_spend_ledger(
     for a day that actually had spend (`reviews.reserve_spend` /
     `settle_spend` write it), so a quiet stretch simply contributes no rows
     — taking the N most recent ROWS instead would answer a 30-day question
-    with a quarter's worth of spend on a deployment that sat idle. The table
-    holds at most one row per UTC day, so a full scan of it is bounded by
-    the deployment's age rather than by review volume; rows are sorted
-    newest-first on `spend_date` (a fixed-width `YYYY-MM-DD` string, so a
-    plain reverse string sort is a true date sort).
+    with a quarter's worth of spend on a deployment that sat idle. The table's
+    key is the day itself, so the N dates are built up front and read with
+    `BatchGetItem` (issue #118): the cost is N keys however many days the
+    deployment has ever recorded, and a day with no row is just absent. Rows
+    are sorted newest-first on `spend_date` (a fixed-width `YYYY-MM-DD`
+    string, so a plain reverse string sort is a true date sort).
 
     `today` is always present and always well-formed, even on a day with no
     row yet. `worst_case_reservation_usd_cents` is what ONE review reserves
@@ -293,18 +341,11 @@ def get_spend_ledger(
     window = _clamp(days, SPEND_LEDGER_DEFAULT_DAYS, 1, SPEND_LEDGER_MAX_DAYS)
     now = time.time() if now_epoch is None else now_epoch
     today_key = time.strftime("%Y-%m-%d", time.gmtime(now))
-    # The first day IN the window: N days ending today, so N-1 days back.
-    # Plain epoch arithmetic is exact here because these are UTC days and
-    # UTC has no DST shifts.
-    window_start_key = time.strftime("%Y-%m-%d", time.gmtime(now - (window - 1) * 86400))
-
-    table = dynamodb_resource.Table(os.environ["DAILY_SPEND_TABLE"])
-    rows: list[dict[str, Any]] = []
-    resp = table.scan()
-    rows.extend(resp.get("Items", []))
-    while "LastEvaluatedKey" in resp:
-        resp = table.scan(ExclusiveStartKey=resp["LastEvaluatedKey"])
-        rows.extend(resp.get("Items", []))
+    # Issue #118: the table's PK is `spend_date`, so the N days asked for are
+    # N known keys -- one BatchGetItem, not a scan of every day ever written.
+    # N days ending today, so N-1 days back.
+    window_keys = _spend_window_keys(window, now)
+    rows = _batch_get_spend_rows(dynamodb_resource, os.environ["DAILY_SPEND_TABLE"], window_keys)
 
     projected = [_spend_day_view(row, enforced_cap_cents) for row in rows]
     projected.sort(key=lambda d: str(d.get("spend_date") or ""), reverse=True)
@@ -313,11 +354,9 @@ def get_spend_ledger(
         (d for d in projected if d.get("spend_date") == today_key),
         _empty_spend_day(today_key, enforced_cap_cents),
     )
-    # Bounded on BOTH ends: a row dated after today is not part of "the last
-    # N days" either, whatever wrote it.
-    in_window = [
-        d for d in projected if window_start_key <= str(d.get("spend_date") or "") <= today_key
-    ]
+    # The keys requested ARE the window, so nothing dated after today or
+    # before its first day can be here.
+    in_window = projected
 
     next_review_cents = reviews_module.compute_worst_case_reservation_usd_cents(dynamodb_resource)
     spent_today_cents = int(today["reserved_usd_cents"])
