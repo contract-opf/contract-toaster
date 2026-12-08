@@ -470,6 +470,109 @@ describe('AdminPlaybooks — upload', () => {
     expect(success.textContent).not.toContain('SERVER-WARNING-TEXT-THAT-MUST-NOT-RENDER');
   });
 
+  it('lists the short rules the leakage gate does not guard, by id only (issue #44)', async () => {
+    stubRoutes([
+      {
+        method: 'POST',
+        suffix: '/synthetic-nda-sample/versions',
+        status: 200,
+        body: {
+          playbook_id: 'synthetic-nda-sample',
+          version: 'v4.0.0',
+          artifact_kind: 'opf-0.6',
+          unguarded_short_rules: [
+            { rule: 'floor.invariants[payment-terms].statement', check: 'playbook', length: 6 },
+            { rule: 'floor.invariants[payment terms].statement', check: 'playbook', length: 6 },
+            { rule: '<img src=x onerror=alert(1)>', check: 'playbook', length: 6 },
+          ],
+        },
+      },
+    ]);
+    await renderPanel();
+    await openUpload();
+
+    fireEvent.change(screen.getByTestId('admin-playbooks-upload-playbook'), {
+      target: { value: 'synthetic-nda-sample' },
+    });
+    fireEvent.change(screen.getByTestId('admin-playbooks-upload-version'), {
+      target: { value: 'v4.0.0' },
+    });
+    fireEvent.change(screen.getByTestId('admin-playbooks-upload-file'), {
+      target: { files: [new File(['{}'], 'playbook.opf.json', { type: 'application/json' })] },
+    });
+    fireEvent.click(screen.getByTestId('admin-playbooks-upload-submit'));
+
+    const note = await screen.findByTestId('admin-playbooks-upload-unguarded');
+    expect(note.textContent).toContain('floor.invariants[payment-terms].statement');
+    expect(note.textContent).toContain('under 40 characters');
+    // Ids are free strings: one with a space is shown, not discarded.
+    expect(note.textContent).toContain('floor.invariants[payment terms].statement');
+    // Every entry is rendered as escaped text, never as markup.
+    expect(note.textContent).toContain('<img src=x onerror=alert(1)>');
+    expect(note.querySelector('img')).toBeNull();
+  });
+
+  it('counts, rather than hides, the short rules past the display cap (issue #44)', async () => {
+    const many = Array.from({ length: 30 }, (_, i) => ({
+      rule: `floor.invariants[rule ${i.toString()}].statement`,
+      check: 'playbook',
+      length: 6,
+    }));
+    stubRoutes([
+      {
+        method: 'POST',
+        suffix: '/synthetic-nda-sample/versions',
+        status: 200,
+        body: {
+          playbook_id: 'synthetic-nda-sample',
+          version: 'v4.0.0',
+          artifact_kind: 'opf-0.6',
+          unguarded_short_rules: [...many, { check: 'playbook', length: 6 }],
+        },
+      },
+    ]);
+    await renderPanel();
+    await openUpload();
+
+    fireEvent.change(screen.getByTestId('admin-playbooks-upload-playbook'), {
+      target: { value: 'synthetic-nda-sample' },
+    });
+    fireEvent.change(screen.getByTestId('admin-playbooks-upload-version'), {
+      target: { value: 'v4.0.0' },
+    });
+    fireEvent.change(screen.getByTestId('admin-playbooks-upload-file'), {
+      target: { files: [new File(['{}'], 'playbook.opf.json', { type: 'application/json' })] },
+    });
+    fireEvent.click(screen.getByTestId('admin-playbooks-upload-submit'));
+
+    const note = await screen.findByTestId('admin-playbooks-upload-unguarded');
+    expect(note.textContent).toContain('rule 0]');
+    expect(note.textContent).toContain('rule 24]');
+    expect(note.textContent).not.toContain('rule 25]');
+    // 5 named rules past the cap, plus the one entry with no usable id.
+    expect(note.textContent).toContain('6 further short rules not shown');
+  });
+
+  it('shows no unguarded-rules note when the list is empty or absent', async () => {
+    stubRoutes();
+    await renderPanel();
+    await openUpload();
+
+    fireEvent.change(screen.getByTestId('admin-playbooks-upload-playbook'), {
+      target: { value: 'synthetic-nda-sample' },
+    });
+    fireEvent.change(screen.getByTestId('admin-playbooks-upload-version'), {
+      target: { value: 'v4.0.0' },
+    });
+    fireEvent.change(screen.getByTestId('admin-playbooks-upload-file'), {
+      target: { files: [new File(['{}'], 'playbook.opf.json', { type: 'application/json' })] },
+    });
+    fireEvent.click(screen.getByTestId('admin-playbooks-upload-submit'));
+
+    await screen.findByTestId('admin-playbooks-upload-success');
+    expect(screen.queryByTestId('admin-playbooks-upload-unguarded')).toBeNull();
+  });
+
   it('keeps the ordinary success copy for an OPF upload', async () => {
     stubRoutes();
     await renderPanel();

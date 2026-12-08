@@ -1431,8 +1431,24 @@ a confidential statement that merely contains a clause name still blocks; and
 both are scoped to the OPF builder, because a v1 `hard_rejections` rule id is a
 deliberately short confidential identifier rather than published vocabulary.
 The unfiltered lists still feed the check-1 exemption, so a text dropped from
-check 2 is never promoted into check 1. A short-but-not-single-word gram is a
-separate, still-open hazard — issue #617.
+check 2 is never promoted into check 1. **Short rules are not forbidden phrases (issue #44).** The same builder also
+drops, from `playbook_ngrams` (check 2) and `standard_clause_ngrams` (check 2b),
+any gram whose whole text is under 40 characters, the category-4 minimum
+(`_MIN_PRECEDENT_SPAN_CHARS`, one constant for both). Owner decision,
+2026-12-07: a short rule such as `net 30` still loads and the model uses it as
+usual, but it is not a gram, because ordinary contract language as a forbidden
+phrase would fail nearly every review as `leakage_detected` while its appearing
+in output reveals almost nothing. It is dropped, not blocked, and never
+silently: `ConfidentialCorpus.unguarded_short_rules` lists each one at its own
+document location, by rule id or entry id and field (for example
+`floor.invariants[payment-terms].statement`; never its text, and never merged
+with another dropped text), the playbook upload and create routes return
+that list as `unguarded_short_rules`, and the Playbooks tab shows it. A rule of
+40 characters or more is unchanged and still blocks. Check 1 already had the
+same 40-character floor; check 3 (counterparty names, precedent ids and aliases)
+is deliberately not given one, since a short counterparty name is exactly what
+it exists to catch; the v1 `from_playbook` builder keeps its deliberately short
+rule ids.
 
 **Field-class scoping matrix for `is_replacement_text` fields.** Not every
 corpus category is checked the same way against fields whose whole purpose is

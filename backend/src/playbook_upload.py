@@ -87,7 +87,7 @@ import json
 import sys
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +100,7 @@ _SCRIPTS_DIR = _REPO_ROOT / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+import leakage_scan  # noqa: E402
 import opf_canonicalize  # noqa: E402
 import opf_load  # noqa: E402
 import playbook_validation  # noqa: E402
@@ -148,6 +149,11 @@ class ValidatedPlaybookUpload:
     accepted_stub_basis: bool
     storage_text: str
     source_was_html: bool
+    # Issue #44: playbook rules too short to guard (under the leakage
+    # corpus's minimum gram length). The playbook loads and the model uses
+    # them as usual; they are only not forbidden phrases. Each entry is
+    # `{"rule", "check", "length"}` -- an id/path, never the rule's text.
+    unguarded_short_rules: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _opf_artifact_kind(opf_version: Any) -> str:
@@ -397,6 +403,7 @@ def _finish_opf(
         accepted_stub_basis=accepted_stub_basis,
         storage_text=opf_canonicalize.canonicalize(doc),
         source_was_html=source_was_html,
+        unguarded_short_rules=leakage_scan.unguarded_short_rules(doc),
     )
 
 

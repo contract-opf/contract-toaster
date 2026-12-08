@@ -355,6 +355,13 @@ in the document, and `_validate_doc` refuses it with `OpfCitationError` (pointer
 `clause_path`) right after the sibling-id check — the same rule as playbook-engine's
 `_check_text_within_span` (`tests/test_opf_list_citation_span.py`).
 
+Intake does not refuse a **short rule** (issue #44, owner decision 2026-12-07). A Floor statement,
+rationale or precedent text under 40 characters loads and is used by the model as usual, but the
+leakage gate does not guard it (a phrase like `net 30` would otherwise fail nearly every review). The
+upload and create routes return `unguarded_short_rules` (rule id or document path, never the text) and
+the Playbooks tab lists them; see `docs/output-contract.md` and `docs/threat-model.md`, "Model output
+leakage".
+
 ### Gate 7 — "approved hashes match the artifacts being promoted"
 
 Gate 7 is now implementable step-by-step:
