@@ -936,7 +936,7 @@
   margin: 0 0 6px;
   overflow-wrap: anywhere;
 }
-/* "Reviewing as" on the preflight ticket (issues #48 / #176): the one line a
+/* "Counterparty" on the preflight ticket (issues #48 / #176): the one line a
    reviewer must be able to sanity-check before spend, so it is set just under
    the ticket's title size (19px) rather than as another stat. A guess also takes
    .od-warning's amber rule, which is why the two carry the same weight. A

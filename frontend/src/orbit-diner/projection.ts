@@ -172,7 +172,7 @@ export interface ReviewProjectionState {
   /** The preflight mismatch sentence, naming type and selected playbook. */
   preflightMismatchNote?: string;
   /**
-   * "Reviewing as" — the counterparty and role the preflight read, with the
+   * "Counterparty" — the counterparty and role the preflight read, with the
    * guess marking and the override pointer already in the sentence (issues
    * #48 / #176). Composed in `ReviewSubmission`; carries no document text
    * the panel could re-derive.

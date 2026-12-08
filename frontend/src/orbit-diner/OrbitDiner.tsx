@@ -1920,7 +1920,7 @@ export function OrbitDiner({
                           }
                           data-testid="review-preflight-reviewing-as"
                         >
-                          <strong>Reviewing as:</strong>{" "}
+                          <strong>Counterparty:</strong>{" "}
                           {m.preflight.reviewingAs}
                         </p>
                       )}

@@ -46,9 +46,6 @@ Input event shape (from the state machine, pointer-only):
     # reads them from the same execution input:
     "toaster_guidance": "...", "notes_mode": "...", "markup_intensity": "...",
     "instructions_text": "...",
-    # issues #176 / #48: the counterparty the preflight card showed, for the
-    # leakage scan (absent when none was detected):
-    "counterparty_name": "...", "counterparty_is_guess": true,
     "semaphore_acquired": true, ...
   }
 
@@ -365,11 +362,11 @@ def run_review_stage(
             bundle,
             counting,
             review_id=review_id,
-            # Issues #176 / #48: parity with `run_real_pipeline` -- the name is
-            # the leakage scan's current-counterparty name, used only where
-            # the document itself carries it.
-            detected_counterparty_name=event.get("counterparty_name") or None,
-            detected_counterparty_is_guess=event.get("counterparty_is_guess") is not False,
+            # Issues #176 / #48: no `detected_counterparty_name` here, on
+            # purpose. The name is Confidential, so it is not in the (unpurged)
+            # execution input, and this role has no DynamoDB access by design
+            # (data-class isolation, issue #70 AC B) to read it off the row.
+            # The AWS review stage therefore runs the #174 stand-in.
             toaster_guidance=event.get("toaster_guidance") or "",
             notes_mode=event.get("notes_mode") or "external",
             markup_intensity=event.get("markup_intensity") or "medium",

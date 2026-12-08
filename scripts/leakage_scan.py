@@ -1752,6 +1752,21 @@ def _counterparty_name_match(text: str, names: list[str]) -> str | None:
     return None
 
 
+class CarriedCounterpartyName(str):
+    """A counterparty name the review's preflight DETECTED and that the text
+    under review carries (`counterparty_carried_by`), as opposed to a name a
+    caller asserts outright (#208).
+
+    It is a plain `str` to everything except `LeakageScanner.scan`'s deal-slug
+    exemption, which it never reaches: a detected name is a cheap-model
+    reading (or a forged form field), and the stand-in it replaces
+    (`without_names_the_document_carries`) never touched deal slugs, so
+    letting it unblock a held slug would widen the exemption past that
+    stand-in (#243 review). It exempts held `counterparty_names` only."""
+
+    __slots__ = ()
+
+
 def counterparty_carried_by(name: Any, document_texts: list[Any]) -> str | None:
     """`name` (stripped) when one of `document_texts` carries it, else None
     (issues #176 / #48): the gate on a counterparty name the review's
@@ -1769,7 +1784,7 @@ def counterparty_carried_by(name: Any, document_texts: list[Any]) -> str | None:
     stripped = name.strip()
     for text in document_texts:
         if isinstance(text, str) and text and _counterparty_name_match(text, [stripped]):
-            return stripped
+            return CarriedCounterpartyName(stripped)
     return None
 
 
@@ -2471,8 +2486,14 @@ class LeakageScanner:
             # matches "Beta Industries") is its own name, not a leak.
             # `prec.<hex>` ids and deal aliases can never equal a name, so
             # they are unaffected.
+            #
+            # Not for a DETECTED name (`CarriedCounterpartyName`, #176): the
+            # stand-in it replaces never touched slugs, so a misread or forged
+            # name must not unblock one.
             precedent_ids = self._corpus.internal_precedent_ids
-            if current_counterparty_name:
+            if current_counterparty_name and not isinstance(
+                current_counterparty_name, CarriedCounterpartyName
+            ):
                 slug_current = _slug_key(current_counterparty_name)
                 precedent_ids = [
                     ident for ident in precedent_ids if _slug_key(ident) != slug_current

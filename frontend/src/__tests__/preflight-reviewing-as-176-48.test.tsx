@@ -1,5 +1,5 @@
 /**
- * preflight-reviewing-as-176-48.test.tsx — the "Reviewing as" line on the
+ * preflight-reviewing-as-176-48.test.tsx — the "Counterparty" line on the
  * preflight card (issues #48 / #176).
  *
  * The owner accepted a cheap model naming the counterparty on the explicit
@@ -124,14 +124,14 @@ beforeEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('preflight "Reviewing as" — issues #48 / #176', () => {
+describe('preflight "Counterparty" — issues #48 / #176', () => {
   it('names the party AND the role in plain words, inside the preflight card', async () => {
     mount(preflightBody());
     const line = await reviewingAs();
 
     expect(screen.getByTestId('review-preflight-card')).toContainElement(line);
     expect(text(line)).toBe(
-      'Reviewing as: Lakeside Care Facility, Inc. (the Educational Institution). ' +
+      'Counterparty: Lakeside Care Facility, Inc. (the Educational Institution). ' +
         'If this is wrong, say so in Special instructions.',
     );
   });
@@ -148,7 +148,7 @@ describe('preflight "Reviewing as" — issues #48 / #176', () => {
     const line = await reviewingAs();
 
     expect(text(line)).toBe(
-      'Reviewing as: Lakeside Care Facility, Inc. (the Educational Institution). ' +
+      'Counterparty: Lakeside Care Facility, Inc. (the Educational Institution). ' +
         'This is a guess. If it is wrong, say so in Special instructions.',
     );
     // Asserted on the class because jsdom runs with `css: false`: the same
@@ -184,7 +184,7 @@ describe('preflight "Reviewing as" — issues #48 / #176', () => {
     mount(preflightBody({ counterparty_party: null, counterparty_role: null }));
     const line = await reviewingAs();
     expect(text(line)).toBe(
-      'Reviewing as: Not identified. If it matters, say who you are reviewing as in Special instructions.',
+      'Counterparty: Not identified. If it matters, name the counterparty in Special instructions.',
     );
     expect(line).toHaveClass('od-warning');
   });

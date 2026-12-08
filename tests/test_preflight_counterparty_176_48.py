@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Issues #176 + #48: the review learns the counterparty from preflight, shows it
-on the preflight card ("Reviewing as"), and threads it to the leakage scan.
+on the preflight card ("Counterparty"), and threads it to the leakage scan.
 
 Owner decision (2026-12-07): preflight, which already reads the first pages
 with a cheap model before any paid pass, names the counterparty and its role;
@@ -73,6 +73,7 @@ from test_deal_aliases_173 import (  # noqa: E402
     _corpus,
     _issue,
     _load,
+    _output,
 )
 from test_hard_ledger import _docx, _response, _verdict  # noqa: E402
 from test_leakage_counterparty_names_174 import _PARTIES  # noqa: E402
@@ -347,9 +348,11 @@ class TestSubmissionCarriesTheCounterparty(pf491.api84.ReviewApiTestBase):
         row = self._reviews_table().items[review_id]
         self.assertEqual(row["counterparty_name"], "Lakeside Care Facility, Inc.")
         self.assertIs(row["counterparty_is_guess"], False)
+        # Confidential, so NOT in the (unpurged) execution input.
         payload = self._execution_input(review_id)
-        self.assertEqual(payload["counterparty_name"], "Lakeside Care Facility, Inc.")
-        self.assertIs(payload["counterparty_is_guess"], False)
+        self.assertNotIn("counterparty_name", payload)
+        self.assertNotIn("counterparty_is_guess", payload)
+        self.assertNotIn("Lakeside", json.dumps(payload))
 
     def _guess_recorded(self, owner: str, **data: str) -> Any:
         resp = self._post(owner, counterparty_name="Lakeside", **data)
@@ -447,6 +450,42 @@ class TestTheExemptionIsAnIntersection(unittest.TestCase):
         )
         self.assertEqual(_names(narrowed), [])
 
+    def test_a_detected_name_never_unblocks_a_held_deal_slug(self):
+        """#243 review: the #208 branch also drops a held `internal_precedent_
+        ids` slug equal to the current name. The stand-in never touched slugs,
+        so a detected (possibly forged) name must not: "Gamma Holdings" must
+        not unblock the held slug `gamma-holdings`."""
+        corpus = leakage_scan.ConfidentialCorpus(internal_precedent_ids=["gamma-holdings"])
+        texts = ["The Recipient's affiliates include Gamma Holdings, Inc.."]
+        said = "As gamma-holdings signed before, we keep the two-year term."
+
+        def blocked(current):
+            outcome = leakage_scan.scan_model_output(
+                _output(_issue(external_rationale_for_footnote=said)),
+                corpus,
+                current_counterparty_name=current,
+            )
+            return outcome.blocked and outcome.rule_id == "internal-precedent-id"
+
+        self.assertTrue(blocked(None))
+        # An outright caller-asserted name keeps its #208 meaning.
+        self.assertFalse(blocked("Gamma Holdings"))
+        # A detected one does not reach the slug branch, whatever its form.
+        for name in ("Gamma Holdings", "Gamma Holdings, Inc."):
+            carried = leakage_scan.counterparty_carried_by(name, texts)
+            self.assertIsInstance(carried, leakage_scan.CarriedCounterpartyName)
+            self.assertTrue(blocked(carried), name)
+        # ...and on the real path, through run_review.
+        for guess in (True, False):
+            result = _run(
+                _affiliate_doc(),
+                said,
+                corpus=leakage_scan.ConfidentialCorpus(internal_precedent_ids=["gamma-holdings"]),
+                detected_counterparty_name="Gamma Holdings, Inc.",
+                detected_counterparty_is_guess=guess,
+            )
+            self.assertTrue(_blocked(result), (guess, result["status"], result.get("reason")))
+
     def test_the_narrowed_set_never_drops_more_than_the_stand_in(self):
         """The safety property, over every combination: whatever name is
         supplied -- right, wrong, forged -- the held names left are a
@@ -481,6 +520,19 @@ class TestTheExemptionIsAnIntersection(unittest.TestCase):
                         )
                     )
                     self.assertTrue(baseline <= left, (baseline, left))
+                    # A held deal slug is never unblocked by the carried name.
+                    carried = leakage_scan.counterparty_carried_by(name, texts)
+                    if carried:
+                        slug_corpus = leakage_scan.ConfidentialCorpus(
+                            internal_precedent_ids=["gamma-holdings", "epsilon-systems"]
+                        )
+                        for slug in ("gamma-holdings", "epsilon-systems"):
+                            outcome = leakage_scan.scan_model_output(
+                                _output(_issue(external_rationale_for_footnote=f"As {slug} did.")),
+                                slug_corpus,
+                                current_counterparty_name=carried,
+                            )
+                            self.assertTrue(outcome.blocked, (name, slug))
                     # ...and the rest of the corpus is untouched.
                     self.assertEqual(
                         dataclasses.replace(
@@ -687,12 +739,13 @@ class TestEveryProductionCallSiteThreadsTheName(unittest.TestCase):
         self.assertIs(params["detected_counterparty_is_guess"].default, True)
         runner = (REPO_ROOT / "backend/src/pipeline_runner.py").read_text(encoding="utf-8")
         self.assertIn("detected_counterparty_name=detected_counterparty_name", runner)
-        self.assertIn('payload.get("counterparty_name")', runner)
+        self.assertIn("_read_detected_counterparty(", runner)
+        self.assertNotIn('payload.get("counterparty_name")', runner)
         # The AWS review-stage Lambda is the other production `run_review`
         # caller; it must carry the same two keys from its event.
         stage = (REPO_ROOT / "infra/lambda/review_stage/handler.py").read_text(encoding="utf-8")
-        self.assertIn('detected_counterparty_name=event.get("counterparty_name")', stage)
-        self.assertIn('event.get("counterparty_is_guess")', stage)
+        # ...which deliberately carries none: no DynamoDB access by design.
+        self.assertNotIn("detected_counterparty_name=", stage)
         callers = [
             str(path.relative_to(REPO_ROOT))
             for root in ("backend/src", "infra/lambda", "scripts")

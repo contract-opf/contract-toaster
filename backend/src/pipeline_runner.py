@@ -1778,6 +1778,21 @@ def _write_real_terminal(
             raise
 
 
+def _read_detected_counterparty(review_id: str, dynamodb_resource: Any) -> tuple[str | None, bool]:
+    """The counterparty the preflight card showed (issues #176 / #48), read
+    from the review's own row. Fail-soft to `(None, True)`: no name means the
+    review runs exactly as it did before this existed (the #174 stand-in)."""
+    try:
+        table = dynamodb_resource.Table(os.environ["REVIEWS_TABLE"])
+        item = table.get_item(Key={"review_id": review_id}).get("Item") or {}
+        name = item.get("counterparty_name")
+        if not isinstance(name, str) or not name.strip():
+            return None, True
+        return name, item.get("counterparty_is_guess") is not False
+    except Exception:  # noqa: BLE001 -- advisory input, never fail a review over it
+        return None, True
+
+
 def run_real_pipeline(
     review_id: str,
     payload: dict[str, Any],
@@ -1989,8 +2004,11 @@ def run_real_pipeline(
         # the leakage scan only where the document carries it. Absent (no
         # detection, an older payload) is the ordinary case and means exactly
         # the behaviour before this existed.
-        detected_counterparty_name = payload.get("counterparty_name") or None
-        detected_counterparty_is_guess = payload.get("counterparty_is_guess") is not False
+        # Read from the reviews row, NOT the execution payload: the name is
+        # Confidential and the payload (Step Functions history) is not purged.
+        detected_counterparty_name, detected_counterparty_is_guess = _read_detected_counterparty(
+            review_id, dynamodb_resource
+        )
         # Issue #582 investigation (Defect 2): `run_review`'s `policy=` param
         # is deliberately NOT threaded here. This is not a missed wire -- it
         # was checked, end to end, and there is genuinely no review-policy

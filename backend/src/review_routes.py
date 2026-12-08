@@ -545,7 +545,7 @@ async def post_review(
 
     counterparty_name / counterparty_is_guess (issues #176 / #48, optional):
     the counterparty the review's own preflight card showed the reviewer
-    ("Reviewing as ..."), echoed back by the SPA. Untrusted input -- cleaned
+    ("Counterparty ..."), echoed back by the SPA. Untrusted input -- cleaned
     here (`preflight_pass.normalize_counterparty_name`), recorded on the row
     and in the execution input, and used by the pipeline ONLY as the leakage
     scan's current-counterparty name, and only where the document under

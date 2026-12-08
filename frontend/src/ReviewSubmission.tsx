@@ -2912,7 +2912,7 @@ export default function ReviewSubmission(): React.ReactElement {
           formData.append('notes_mode', notesMode);
         }
         // Issues #176 / #48: the counterparty the preflight card showed for
-        // THIS file ("Reviewing as ..."), carried to the review through the
+        // THIS file ("Counterparty ..."), carried to the review through the
         // submission rather than held anywhere new — no storage key, and no
         // second detection. Only while the preflight on screen belongs to the
         // file being submitted (a stale card for a previous file is never
@@ -3916,7 +3916,7 @@ export default function ReviewSubmission(): React.ReactElement {
       .join(' ');
     return clause ? `This ${clause}.` : undefined;
   })();
-  // Issues #48 / #176: "Reviewing as: <party> (<role>)", composed HERE with
+  // Issues #48 / #176: "Counterparty: <party> (<role>)", composed HERE with
   // the rest of the card's sentences. A guess is stated in the same sentence
   // as the name, never in a separate softer line: a confident-looking
   // binding that was a coin flip is the one way this display fails. Every
@@ -3924,7 +3924,7 @@ export default function ReviewSubmission(): React.ReactElement {
   const preflightReviewingAs = (() => {
     if (!preflight || preflight.classification !== 'ok') return undefined;
     if (!preflight.counterpartyParty) {
-      return 'Not identified. If it matters, say who you are reviewing as in Special instructions.';
+      return 'Not identified. If it matters, name the counterparty in Special instructions.';
     }
     const role = preflight.counterpartyRole
       ? ` (${preflight.counterpartyRole})`

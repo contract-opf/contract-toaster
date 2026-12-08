@@ -407,7 +407,7 @@ describe('preflight', () => {
     });
   });
 
-  it('carries the "Reviewing as" sentence and whether it is a guess (issues #48 / #176)', () => {
+  it('carries the "Counterparty" sentence and whether it is a guess (issues #48 / #176)', () => {
     const named = { ...PREFLIGHT, counterpartyParty: 'Lakeside Care Facility, Inc.' };
     const shown = toReviewModel(
       baseState({

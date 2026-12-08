@@ -2744,8 +2744,10 @@ def submit_review(
     """POST /api/reviews (stub is fine per issue #59 AC).
 
     counterparty_name / counterparty_is_guess (issues #176 / #48, optional):
-    the counterparty the preflight card showed, carried into the execution
-    input and onto the row (see `_build_execution_input_json_from_parts`).
+    the counterparty the preflight card showed, recorded on the reviews row
+    ONLY (`_create_review_row`). It is Confidential and deliberately NOT in
+    the Step Functions execution input, which is not purged
+    (docs/data-handling.md); the pipeline reads it back from the row.
     Ignored on the resumed/duplicate path like `toaster_guidance`.
 
     estimated_usd_cents (optional): the expected cost the server computed for
@@ -2867,8 +2869,6 @@ def submit_review(
         notes_mode=notes_mode,
         markup_intensity=markup_intensity,
         instructions_lineage=playbook_version_lineage,
-        counterparty_name=counterparty_name,
-        counterparty_is_guess=counterparty_is_guess,
     )
 
     # Create the submission record (conditional write) BEFORE reserving
@@ -3131,8 +3131,6 @@ def _build_execution_input_json_from_parts(
     notes_mode: str = DEFAULT_NOTES_MODE,
     instructions_lineage: dict[str, str | int | None] | None = None,
     markup_intensity: str = DEFAULT_MARKUP_INTENSITY,
-    counterparty_name: str = "",
-    counterparty_is_guess: bool = True,
 ) -> str:
     """Pointer-only execution input (issue #19): S3 keys and hashes only,
     never document text.
@@ -3197,15 +3195,6 @@ def _build_execution_input_json_from_parts(
     # always carried to `backend/src/pipeline_runner.py`.
     if markup_intensity and markup_intensity != DEFAULT_MARKUP_INTENSITY:
         payload["markup_intensity"] = markup_intensity
-    # Issues #176 / #48: the counterparty the preflight card showed, for the
-    # pipeline to hand to the leakage scan as the current-counterparty name
-    # (`review_spine.run_review`'s `detected_counterparty_name`). "Absent,
-    # never a placeholder": no detection, no keys, a payload byte-identical
-    # to before. Document-derived, so it is in the same class as
-    # `toaster_guidance` for execution-history retention.
-    if counterparty_name:
-        payload["counterparty_name"] = counterparty_name
-        payload["counterparty_is_guess"] = bool(counterparty_is_guess)
     payload.update(_recorded_lineage_fields(opf_lineage))
     payload.update(_recorded_instructions_execution_fields(instructions_lineage))
 

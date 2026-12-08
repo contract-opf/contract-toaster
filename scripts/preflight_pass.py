@@ -34,7 +34,7 @@ so paper side cannot influence the match verdict even by accident.
 
 The same cheap call also names the counterparty -- the party that is not the
 reviewing organization -- and its role, so the preflight card can say
-"Reviewing as: <party> (<role>)" BEFORE any paid pass, and the review can pass
+"Counterparty: <party> (<role>)" BEFORE any paid pass, and the review can pass
 that name to the leakage scan as the #208 current-counterparty name
 (`sanitize_counterparty`). It is display, plus an input to the leakage
 exemption only: `compute_match_verdict` still takes neither the party nor the
