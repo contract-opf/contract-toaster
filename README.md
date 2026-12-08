@@ -101,8 +101,10 @@ contract type never requires a code change or a rebuild.
 - **Call for playbooks:** the project is looking for example playbooks, and
   the maintainers will work with anyone willing to contribute one; no
   technical skill is needed. You keep a private playbook built from your own
-  agreements. All we ask is that you publish the de-identified version, and it
-  can be published anonymously. See the call for playbooks in
+  agreements. All we ask is that you publish the de-identified version. We
+  accept anonymous submissions and will not publish your name or your
+  organization's as the author, and the content is checked for details that
+  point back to you. See the call for playbooks in
   [contract-opf/playbooks](https://github.com/contract-opf/playbooks).
 - **OPF example to upload first:** `playbooks/samples/nda-example.opf.json`
   — playbook-engine's public, synthetic OPF 0.6 NDA example (byte-identical
