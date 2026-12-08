@@ -288,14 +288,27 @@ class TheGateIsNotWeakened(unittest.TestCase):
         result = _review(primary, _critic(primary, _override(reason=CONFIDENTIAL)))
         self.assert_leakage_error(result, "critic_delta.overrides.reason")
 
-    def test_confidential_text_in_the_delivered_edit_still_fails_the_review(self):
-        """The critic KEEPS the primary's leaking edit: it is delivered text,
-        so the whole review fails exactly as before."""
+    def test_confidential_text_in_the_delivered_edit_is_never_delivered(self):
+        """The critic KEEPS the primary's leaking edit. Before issue #250 the
+        whole review failed; under the owner decision of 2026-12-07 that edit
+        alone is withheld (`leakage_scan.drop_leaking_changes`) and the issue
+        stays as a flag. The text is still delivered nowhere."""
         primary = _primary(f"{off._planted(off.S03)['baseline_text']} {CONFIDENTIAL}")
         result = _review(primary, critic_keeps(primary))
-        self.assertEqual(result["status"], "ERROR")
-        self.assertEqual(result["reason"], "leakage_detected")
-        self.assertEqual(result["leakage_rule_id"], "playbook-ngram")
+        self.assertEqual(result["status"], "OK", result.get("reason"))
+        marks = result["findings"][0][leakage_scan.ISSUE_WITHHELD_KEY]
+        self.assertEqual(marks[0]["rule_id"], "playbook-ngram")
+        self.assertIsNone(result["redline_bytes"])
+        self.assertNotIn(CONFIDENTIAL, json.dumps(result["findings"]))
+        self.assertNotIn(CONFIDENTIAL, json.dumps(result["critic_delta"]))
+
+    def test_confidential_text_in_the_summary_still_fails_the_review(self):
+        """The summary cannot be dropped alone (issue #250), so it still ends
+        the whole review."""
+        primary = _primary()
+        critic = critic_keeps(primary, verdict_summary=f"Changes needed. {CONFIDENTIAL}")
+        result = _review(primary, critic)
+        self.assert_leakage_error(result, "verdict_summary")
 
     def test_a_withheld_entry_does_not_shield_its_own_critic_side(self):
         """Both sides leak: the superseded side is withheld, then the gate

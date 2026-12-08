@@ -471,6 +471,32 @@ them on that entry and marks it `primary_withheld` with the field, category and 
 text). The internal footnote then says the reviewer's version was withheld. Every other field still
 fails the whole review closed, including each override's `critic_value`, `reason`, `critic_*` and
 `section_ref` and every delivered field. The withheld text reaches no artifact, view or document.
+Since issue #250 the deprecated `contested_replacements[].primary_replacement_text` is withheld the
+same way. On a real review no audit row is written (`run_review` has no `audit_write`); the record is
+the `primary_withheld` marker and a log line with ids only.
+
+**The leak check runs early and fails softly (owner decision 2026-12-07, issue #250).** Every leak
+failure measured in test runs was a false alarm, most likely the counterparty's own past wording
+reappearing in their new draft. Three changes, none of them a new model call and none touching the
+channels or rulesets:
+
+- *Early check.* After the first pass and before the critic, `run_review` scans the first reviewer's
+  output with the gate's own corpus and rulesets (`leakage_scan.early_leak_findings`) and puts a
+  fixed-text note in the critic's input naming each issue, field and category to reword or drop
+  (`primary_review_pass.render_critic_leak_check_block`). The note never carries the matched wording.
+- *In-document exemption.* Precedent and past-deal wording (digest and evidence precedent texts,
+  dossier excerpts, former forms) that the document under review carries whole counts as a leak on
+  no check (`leakage_scan.without_wording_the_document_carries`, extending #174's names). Confidential
+  posture (posture prose, Floor and manifest rules, why-changed notes, our standard, fallbacks) is
+  never exempt.
+- *Per-change drop.* After the critic and the #238 step, `leakage_scan.drop_leaking_changes`
+  withholds each issue whose fields or edits still match: its edits are rolled back, the matching
+  fields emptied, and it stays as a flag listed in `analysis_report.changes_not_applied` as
+  `leakage_withheld` (the console's refused-edits note counts it). The rest of the review is
+  delivered. The verdict summary, the critic's own reasoning records and anything not tied to one
+  issue still fail the whole review closed at the gate, which is unchanged.
+
+The full rules are in [docs/output-contract.md → The leak check runs early and fails softly](docs/output-contract.md#the-leak-check-runs-early-and-fails-softly-owner-decision-2026-12-07-issue-250).
 
 **Why we don't fine-tune.** See [docs/design-notes.md](docs/design-notes.md). In brief: fine-tuning isn't available for Opus, and 50 examples is too few to overcome a pre-trained model's prior. A codified playbook alone already gives us instant updates without retraining. The design intent, if retrieval is ever wired in and activated, is that RAG would additionally preserve the audit trail that fine-tuning would lose and add per-decision precedent citations — retrieval is dormant by decision today, so no retrieval-based audit trail or citation reaches the model or the output yet (see [Retrieval status](#retrieval-status-dormant-by-decision) and [docs/rag-dormant.md](docs/rag-dormant.md)).
 
@@ -1094,9 +1120,11 @@ normalized (case-folded, whitespace-collapsed) n-gram matching against the set o
 tokens from the system prompt, the active playbook, and the corpus, over **all human-surfaced model
 prose** — `verdict_summary` (ACCEPT path), footnote rationales, critic deltas, and
 `proposed_replacement_text` (redline). The scan runs over the structured-JSON output fields
-independently of which path (ACCEPT or REQUEST_CHANGE) the review is on. A positive detection on any
-scanned field fails the review as `ERROR` / `leakage_detected`. Cost is negligible (CPU only) and
-adds no token spend to the reservation.
+independently of which path (ACCEPT or REQUEST_CHANGE) the review is on. A positive detection on a
+field that cannot be dropped alone (the verdict summary above all) fails the review as `ERROR` /
+`leakage_detected`; one that sits in a single issue's change withholds that change only (issue #250,
+see [Output leakage scan](#output-leakage-scan)). Cost is negligible (CPU only) and adds no token
+spend to the reservation.
 
 **Paraphrase residual risk (known limitation).** The deterministic n-gram layer does not catch
 paraphrase: a model that rephrases a playbook position rather than quoting it verbatim will not be

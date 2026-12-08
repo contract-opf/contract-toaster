@@ -2913,6 +2913,32 @@ CRITIC_DOSSIERS_INTRO = (
 )
 
 
+#: Issue #250 (owner decision 2026-12-07): the early leakage check's note to
+#: the critic. Trusted text, written by code: fixed sentences and, after it,
+#: one fixed-text line per finding (`leakage_scan.render_early_leak_lines`),
+#: naming an issue id, a field and a category -- never the matched wording.
+CRITIC_LEAK_CHECK_INTRO = (
+    "PROTECTED-WORDING CHECK (automated, run on the first reviewer's output before your "
+    "review).\n"
+    "The places listed below repeat wording that must not appear in a delivered review: "
+    "confidential playbook text, a past deal's wording, a former form of ours, a past "
+    "counterparty's name, or your instructions. The wording itself is deliberately not "
+    "repeated here. In your final result, reword each one in our own language or drop it; "
+    "do not carry it over. Anything that still repeats protected wording after your review "
+    "is withheld from the delivered review."
+)
+
+
+def render_critic_leak_check_block(lines: list[str]) -> str:
+    """The early leakage check's block for the critic (issue #250):
+    `CRITIC_LEAK_CHECK_INTRO`, then one `- ` line per finding. `""` when
+    there are none, so a review whose first pass is clean sends the critic
+    exactly the suffix it sent before #250."""
+    if not lines:
+        return ""
+    return "\n".join((CRITIC_LEAK_CHECK_INTRO, *(f"- {line}" for line in lines)))
+
+
 def render_critic_dossiers_block(dossier_lines: list[str]) -> str:
     """The critic-dossier block (issue #40): `CRITIC_DOSSIERS_INTRO`, then
     the dossiers, one canonical JSON line each, in a delimited, untrusted
@@ -3018,6 +3044,7 @@ def critic_role_suffix(
     with_document: bool = True,
     hard_ledger_text: str = "",
     dossier_text: str = "",
+    leak_check_text: str = "",
 ) -> str:
     """The critic pass's role suffix (issue #148): [the per-review control
     layer -- the SAME bytes the primary's suffix opened with] -> the critic
@@ -3049,11 +3076,18 @@ def critic_role_suffix(
     `dossier_text` (issue #40, default `""`): the selected critic dossiers
     (`render_critic_dossiers_block`), in the slot ARCHITECTURE.md's per-pass
     manifest reserves for them -- after the first reviewer's output. Empty
-    adds nothing, as above."""
+    adds nothing, as above.
+
+    `leak_check_text` (issue #250, default `""`): the early leakage check's
+    block (`render_critic_leak_check_block`), after the ledger and before
+    the first reviewer's output, so that output stays the last thing the
+    critic reads before the dossiers. Empty adds nothing, as above."""
     parts = [request_control_text] if request_control_text.strip() else []
     parts.append(CRITIC_TASKING_BLOCK if with_document else CRITIC_TASKING_BLOCK_NO_DOCUMENT)
     if hard_ledger_text.strip():
         parts.append(hard_ledger_text)
+    if leak_check_text.strip():
+        parts.append(leak_check_text)
     parts.append(
         _delimited_block("PRIMARY_REVIEWER_OUTPUT", json.dumps(primary_output, sort_keys=True))
     )
@@ -3104,6 +3138,7 @@ def assemble_user_prompt_critic(
     request_control_text: str = "",
     hard_ledger_text: str = "",
     dossier_text: str = "",
+    leak_check_text: str = "",
 ) -> str:
     """Critic-pass user prompt, as ONE string (the capability-False path):
     the counterparty document the primary pass read, then the critic's role
@@ -3140,6 +3175,7 @@ def assemble_user_prompt_critic(
         with_document=bool(doc_text),
         hard_ledger_text=hard_ledger_text,
         dossier_text=dossier_text,
+        leak_check_text=leak_check_text,
     )
     if not doc_text:
         return suffix
@@ -3304,6 +3340,7 @@ def assemble_user_content_critic(
     request_control_text: str = "",
     hard_ledger_text: str = "",
     dossier_text: str = "",
+    leak_check_text: str = "",
 ) -> "str | list[dict[str, Any]]":  # noqa: UP037
     """The critic-pass user content `critic_review_pass.run_critic_pass`
     sends (issue #148) -- the critic's mirror of
@@ -3327,6 +3364,7 @@ def assemble_user_content_critic(
             request_control_text=request_control_text,
             hard_ledger_text=hard_ledger_text,
             dossier_text=dossier_text,
+            leak_check_text=leak_check_text,
         )
     return build_document_cached_user_content(
         doc_text,
@@ -3336,6 +3374,7 @@ def assemble_user_content_critic(
             with_document=True,
             hard_ledger_text=hard_ledger_text,
             dossier_text=dossier_text,
+            leak_check_text=leak_check_text,
         ),
     )
 

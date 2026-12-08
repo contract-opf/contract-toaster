@@ -108,7 +108,23 @@ replaced, which the review does not deliver) on exactly the channel and
 ruleset above, and on a hit empties them on that entry instead of failing
 the whole review. `run_leakage_gate` itself is unchanged and still fails
 closed on every field, so a caller that skips the withholding step blocks as
-before.
+before. Since issue #250 the deprecated `contested_replacements[]` entry's
+`primary_replacement_text` is withheld the same way.
+
+**The leak check runs early and fails softly (owner decision 2026-12-07,
+issue #250).** Three additions around the unchanged gate:
+
+  * `early_leak_findings` / `render_early_leak_lines`: the first reviewer's
+    output is scanned before the critic runs, and the critic is told which
+    issue, field and category to reword or drop -- never the matched text.
+  * `without_wording_the_document_carries`: a precedent or past-deal text
+    (`ConfidentialCorpus.document_exemptable_texts`) the document under
+    review carries whole is dropped from checks 2 and 4, beside the #174
+    names. Confidential posture is never in that list.
+  * `drop_leaking_changes`: a match that survives the critic withholds only
+    the issue it sits in (edits rolled back, matching fields emptied,
+    `ISSUE_WITHHELD_KEY` set); the verdict summary and everything not tied
+    to one issue still fail closed through `run_leakage_gate`.
 
 `external_rationale_for_footnote` in particular stays external-bound in
 every notes mode: it is dropped verbatim into the delivered `.docx`
@@ -402,6 +418,7 @@ import logging
 import re
 import sys
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -1804,6 +1821,62 @@ def without_names_the_document_carries(
     return dataclasses.replace(corpus, counterparty_names=kept)
 
 
+def without_wording_the_document_carries(
+    corpus: ConfidentialCorpus, document_texts: list[Any]
+) -> ConfidentialCorpus:
+    """`corpus` without the wording the document under review already carries
+    (issue #250, owner decision 2026-12-07): the #174 counterparty names
+    (`without_names_the_document_carries`), and every precedent or past-deal
+    text in `corpus.document_exemptable_texts` whose whole `_normalize`d form
+    the document contains, matched as a whole token exactly as check 2
+    matches a gram (`_contains_token`). Such a text is dropped from
+    `playbook_ngrams` (check 2) and from `precedent_verbatim_spans` (check 4),
+    so it counts as a leak on no check.
+
+    Why this is safe: a review that repeats the counterparty's own draft back
+    to them discloses nothing to them. The measured false alarms were exactly
+    this -- a repeat counterparty's past wording, held as a precedent text,
+    reappearing in their new draft and then in the review.
+
+    What it never exempts:
+
+      - a confidential-posture text (posture prose, a Floor or manifest
+        rule, a dossier floor rule, a why-changed note, our standard or a
+        fallback): `from_opf_document` leaves every one of them out of
+        `document_exemptable_texts`, even where the document carries it;
+      - a precedent text the document does not carry WHOLE: a partial
+        overlap is not the document's own wording, and the text stays held;
+      - check 1 (system prompt), check 2b (our standard), check 3's
+        precedent ids and aliases, and check 5: none of them holds a
+        precedent text.
+
+    The document is read as one text, paragraphs joined by line breaks, so
+    a precedent text that spans paragraphs is found; `_normalize` folds the
+    breaks into spaces on both sides."""
+    corpus = without_names_the_document_carries(corpus, document_texts)
+    exemptable = corpus.document_exemptable_texts
+    if not exemptable:
+        return corpus
+    texts = [text for text in document_texts if isinstance(text, str) and text]
+    if not texts:
+        return corpus
+    norm_document = _normalize("\n".join(texts))
+    carried = {
+        _normalize(text)
+        for text in exemptable
+        if _normalize(text) and _contains_token(norm_document, _normalize(text))
+    }
+    if not carried:
+        return corpus
+    return dataclasses.replace(
+        corpus,
+        playbook_ngrams=[g for g in corpus.playbook_ngrams if _normalize(g) not in carried],
+        precedent_verbatim_spans=[
+            s for s in corpus.precedent_verbatim_spans if _normalize(s) not in carried
+        ],
+    )
+
+
 def _without_public_vocabulary(grams: list[str], vocabulary: set[str]) -> list[str]:
     """Drop the grams that are the playbook's public clause vocabulary rather
     than its confidential reasoning (issue #616). Two rules, both narrow:
@@ -1989,6 +2062,14 @@ class ConfidentialCorpus:
     # because their whole text is under the minimum gram length. Reported to
     # the admin (never the text); empty on the v1 path, which has no minimum.
     unguarded_short_rules: list[UnguardedShortRule] = field(default_factory=list)
+    # Issue #250 (owner decision 2026-12-07): the precedent and past-deal
+    # texts held in `playbook_ngrams` / `precedent_verbatim_spans` that are
+    # exempt where the document under review itself carries them
+    # (`without_wording_the_document_carries`). Never a confidential-posture
+    # text: a text that is also posture prose, a Floor or manifest rule, a
+    # why-changed note, our standard or a fallback is left out at build time.
+    # Empty on the v1 path, whose grams are all hard-rejection rules.
+    document_exemptable_texts: list[str] = field(default_factory=list)
 
     @classmethod
     def from_playbook(
@@ -2253,6 +2334,9 @@ class ConfidentialCorpus:
                 aliased = deal_aliases.alias_text(rationale, deal_alias_map)
                 if aliased != rationale:
                     playbook_ngrams.append(aliased)
+        # Issue #250: posture prose and the Floor, as held so far -- the
+        # confidential posture a document exemption never reaches.
+        posture_texts = list(playbook_ngrams)
 
         # Issue #180: a precedent text contained in today's standard (a deal
         # that signed a shorter former form as it stood) IS our standard, so
@@ -2262,9 +2346,10 @@ class ConfidentialCorpus:
             _opf_digest_precedent_texts(opf_doc), standard_keys
         )
         playbook_ngrams.extend(digest_precedent_texts)
-        playbook_ngrams.extend(
-            _without_contained_standard(_opf_evidence_precedent_texts(opf_doc), standard_keys)
+        evidence_precedent_texts = _without_contained_standard(
+            _opf_evidence_precedent_texts(opf_doc), standard_keys
         )
+        playbook_ngrams.extend(evidence_precedent_texts)
         standard_clause_ngrams.extend(_opf_standard_texts(opf_doc))
         # Issue #177 (OPF 0.6): our former forms' wording, never one that
         # reads as today's standard, and the owner's why-changed note, on
@@ -2293,6 +2378,16 @@ class ConfidentialCorpus:
         # record -- leaves the corpus byte-identical. A dossier text that is
         # already allowlisted as our standard is never also blocked.
         dossier_blocked, dossier_standards, dossier_excerpts = _opf_dossier_texts(opf_doc)
+        # Issue #250: the dossiers' Floor rules (every blocked text that is
+        # not one of the excerpts, counted, so a rule worded like an excerpt
+        # is still a rule) are confidential posture, never exempt.
+        excerpt_counts = Counter(dossier_excerpts)
+        dossier_floor_rules: list[str] = []
+        for text in dossier_blocked:
+            if excerpt_counts[text]:
+                excerpt_counts[text] -= 1
+            else:
+                dossier_floor_rules.append(text)
         # Issue #180: a dossier excerpt contained in today's standard is our
         # standard, so it is neither blocked nor a span. Floor statements and
         # rationales in `dossier_blocked` are not precedent texts and stay.
@@ -2392,6 +2487,37 @@ class ConfidentialCorpus:
         blocked_standard_clause_ngrams = [
             g for g in blocked_standard_clause_ngrams if not _is_short_gram(g)
         ]
+        # Issue #250 (owner decision 2026-12-07): which held texts are past
+        # deals' or former forms' wording, and so exempt where the document
+        # under review carries them. A text that is ALSO a confidential-posture
+        # text -- posture prose, a Floor or manifest rule, a dossier floor
+        # rule, the owner's why-changed note, our standard or a fallback --
+        # is never exempt, compared in the scanner's normal form.
+        precedent_texts = list(
+            dict.fromkeys(
+                [
+                    *digest_precedent_texts,
+                    *evidence_precedent_texts,
+                    *dossier_excerpts,
+                    *prior_form_texts,
+                ]
+            )
+        )
+        posture_keys = {
+            _normalize(text)
+            for text in [
+                *posture_texts,
+                *manifest_statements,
+                *dossier_floor_rules,
+                *why_changed_texts,
+                *standard_clause_ngrams,
+            ]
+        }
+        document_exemptable = [
+            text
+            for text in precedent_texts
+            if _normalize(text) and _normalize(text) not in posture_keys
+        ]
         if unguarded:
             # Counts and rule ids/paths only -- never the rule's text.
             logger.info(
@@ -2428,6 +2554,7 @@ class ConfidentialCorpus:
             ),
             precedent_verbatim_spans=verbatim_spans,
             unguarded_short_rules=unguarded,
+            document_exemptable_texts=document_exemptable,
         )
 
 
@@ -3238,8 +3365,13 @@ def withhold_leaking_superseded_values(
     every one of those keys is withheld from that entry. A string becomes
     `""`, `primary_issue` is removed, and the entry gains
     `OVERRIDE_WITHHELD_KEY` with the field, category and rule id. A
-    non-substantive audit row is written (`leakage_scan_withheld`). The
-    withheld text then reaches no one: not the analysis artifact, not
+    non-substantive audit row (`leakage_scan_withheld`) is written only when
+    the caller supplies `audit_write`; `review_spine.run_review` has none to
+    pass (#242 review), so on a real review the record is that marker, which
+    persists with `critic_delta`, and a log line with the review id. The
+    same holds for a deprecated `contested_replacements[]` entry's
+    `primary_replacement_text`, the critic's restatement of the first
+    reviewer's wording. The withheld text then reaches no one: not the analysis artifact, not
     `get_review_detail`, not an internal footnote (which says the reviewer's
     version was withheld, `redline_generate._critic_delta_internal_notes`).
 
@@ -3264,7 +3396,10 @@ def withhold_leaking_superseded_values(
     if not isinstance(critic_delta, dict):
         return model_output
     overrides = critic_delta.get("overrides")
-    if not isinstance(overrides, list) or not overrides:
+    overrides = overrides if isinstance(overrides, list) else []
+    contested = critic_delta.get("contested_replacements")
+    contested = contested if isinstance(contested, list) else []
+    if not overrides and not contested:
         return model_output
 
     scanner = LeakageScanner(corpus)
@@ -3302,9 +3437,480 @@ def withhold_leaking_superseded_values(
         }
         new_overrides.append(kept)
 
+    # #242 review: the deprecated `contested_replacements[]` carries the first
+    # reviewer's version too, in `primary_replacement_text` (the critic's
+    # restatement of the wording it contests). Withheld on the same terms as
+    # `primary_value`; the critic's own `critic_objection` and
+    # `critic_suggested_replacement` stay with the all-or-nothing gate.
+    new_contested: list[Any] = []
+    for entry in contested:
+        if not isinstance(entry, dict):
+            new_contested.append(entry)
+            continue
+        outcome = _scan_text_field(
+            entry.get("primary_replacement_text"),
+            scanner,
+            "critic_delta.primary_replacement_text",
+            current_counterparty_name,
+            is_replacement_text=True,
+        )
+        if outcome is None:
+            new_contested.append(entry)
+            continue
+        withheld_any = True
+        _write_leakage_audit(
+            audit_write,
+            review_id=review_id,
+            field_name=outcome.field_name or "",
+            category=outcome.category or "",
+            rule_id=outcome.rule_id,
+            action="leakage_scan_withheld",
+        )
+        new_contested.append(
+            {
+                **entry,
+                "primary_replacement_text": "",
+                OVERRIDE_WITHHELD_KEY: {
+                    "field_name": outcome.field_name or "",
+                    "category": outcome.category or "",
+                    "rule_id": outcome.rule_id,
+                },
+            }
+        )
+
     if not withheld_any:
         return model_output
-    return {**model_output, "critic_delta": {**critic_delta, "overrides": new_overrides}}
+    new_delta = dict(critic_delta)
+    if overrides:
+        new_delta["overrides"] = new_overrides
+    if contested:
+        new_delta["contested_replacements"] = new_contested
+    return {**model_output, "critic_delta": new_delta}
+
+
+# ---------------------------------------------------------------------------
+# Issue #250 (owner decision 2026-12-07): the early check before the critic,
+# and the per-change drop after it.
+# ---------------------------------------------------------------------------
+
+#: Where a finding sits: an edit (an issue's inserted text or its replacement
+#: text), one of an issue's prose fields, or the verdict summary.
+LEAK_TARGET_EDIT = "edit"
+LEAK_TARGET_ISSUE_FIELD = "issue_field"
+LEAK_TARGET_SUMMARY = "verdict_summary"
+
+#: Set on an issue whose change the per-change drop withheld: a list of the
+#: non-substantive facts of each detection (field name, category, rule id).
+#: `redline_generate` lists such an issue as a flag with the reason
+#: `leakage_withheld`, which the console's refused-edits note counts.
+ISSUE_WITHHELD_KEY = "leakage_withheld"
+
+#: Set on a computed override whose CRITIC side the per-change drop withheld
+#: because it records a change that was dropped (same shape as
+#: `OVERRIDE_WITHHELD_KEY`).
+OVERRIDE_CRITIC_WITHHELD_KEY = "critic_withheld"
+
+#: The keys of an override's critic side, scanned and cleared together.
+OVERRIDE_CRITIC_KEYS = ("critic_value", "critic_edits", "critic_issue")
+
+
+@dataclass(frozen=True)
+class LeakFinding:
+    """One detection the early check or the per-change drop made: WHERE
+    (`target`: an edit, an issue field or the verdict summary; the
+    `issue_key` and `field_name`) and WHAT KIND (`category`, `rule_id`).
+    Never the matched text, so it may be logged, audited and rendered."""
+
+    target: str
+    issue_key: str | None
+    field_name: str
+    category: str
+    rule_id: str | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "issue_key": self.issue_key,
+            "field_name": self.field_name,
+            "category": self.category,
+            "rule_id": self.rule_id,
+        }
+
+
+def _finding(target: str, issue_key: Any, outcome: ScanOutcome) -> LeakFinding:
+    return LeakFinding(
+        target=target,
+        issue_key=issue_key if isinstance(issue_key, str) else None,
+        field_name=outcome.field_name or "",
+        category=outcome.category or "",
+        rule_id=outcome.rule_id,
+    )
+
+
+def _edit_texts_by_issue(model_output: dict[str, Any]) -> dict[Any, list[tuple[str, str]]]:
+    """`issue_key -> [(field_name, model-authored edit text), ...]`: each
+    `insert` segment and each `insert_block_after` `new_text` -- the texts
+    `_scan_block_edit_fields` scans -- grouped by the issue that authored
+    them."""
+    out: dict[Any, list[tuple[str, str]]] = {}
+    for patch in model_output.get("block_patches") or []:
+        if not isinstance(patch, dict):
+            continue
+        for segment in patch.get("segments") or []:
+            if isinstance(segment, dict) and segment.get("op") == "insert":
+                text = segment.get("text")
+                if isinstance(text, str) and text:
+                    out.setdefault(segment.get("issue_key"), []).append(
+                        (BLOCK_SEGMENT_INSERT_FIELD, text)
+                    )
+    for block_op in model_output.get("block_ops") or []:
+        if isinstance(block_op, dict) and block_op.get("op") == "insert_block_after":
+            text = block_op.get("new_text")
+            if isinstance(text, str) and text:
+                out.setdefault(block_op.get("issue_key"), []).append(
+                    (BLOCK_OP_NEW_TEXT_FIELD, text)
+                )
+    return out
+
+
+def _issue_field_findings(
+    issue: dict[str, Any], scanner: LeakageScanner, current_counterparty_name: str | None
+) -> list[LeakFinding]:
+    """Every scanned field of one issue that the scan blocks, field by field
+    (the gate stops at the first; the drop needs them all)."""
+    findings: list[LeakFinding] = []
+    for field_name in _ISSUE_SCANNED_FIELDS:
+        outcome = _scan_text_field(
+            issue.get(field_name),
+            scanner,
+            field_name,
+            current_counterparty_name,
+            is_replacement_text=field_name in _REPLACEMENT_TEXT_FIELDS,
+        )
+        if outcome is not None:
+            target = (
+                LEAK_TARGET_EDIT
+                if field_name in _REPLACEMENT_TEXT_FIELDS
+                else LEAK_TARGET_ISSUE_FIELD
+            )
+            findings.append(_finding(target, issue.get("issue_key"), outcome))
+    return findings
+
+
+def _edit_findings(
+    edits: list[tuple[str, str]],
+    issue_key: Any,
+    scanner: LeakageScanner,
+    current_counterparty_name: str | None,
+) -> list[LeakFinding]:
+    """The first blocked edit text of one issue, if any (one is enough: the
+    issue's whole change set goes)."""
+    for field_name, text in edits:
+        outcome = _scan_text_field(
+            text, scanner, field_name, current_counterparty_name, is_replacement_text=True
+        )
+        if outcome is not None:
+            return [_finding(LEAK_TARGET_EDIT, issue_key, outcome)]
+    return []
+
+
+def early_leak_findings(
+    model_output: dict[str, Any] | None,
+    corpus: ConfidentialCorpus,
+    *,
+    current_counterparty_name: str | None = None,
+) -> list[LeakFinding]:
+    """The early check (issue #250, owner decision 2026-12-07): every place in
+    the FIRST reviewer's output the leakage scan would block, found BEFORE
+    the critic runs, so the critic can reword or drop it.
+
+    Same corpus, channels, rulesets and replacement-text classes as the gate
+    (`_scan_text_field`), but it does not stop at the first hit: the verdict
+    summary, each issue's scanned fields one by one, and each issue's edits
+    (insert segments and inserted blocks, grouped by `issue_key`). Returns
+    ids, field names and categories only; it never raises and never mutates
+    its input. It decides nothing: the critic's result is final (ADR 0001),
+    and the checks after it judge that result exactly as before."""
+    if not isinstance(model_output, dict):
+        return []
+    scanner = LeakageScanner(corpus)
+    findings: list[LeakFinding] = []
+    summary = _scan_text_field(
+        model_output.get("verdict_summary"),
+        scanner,
+        "verdict_summary",
+        current_counterparty_name,
+    )
+    if summary is not None:
+        findings.append(_finding(LEAK_TARGET_SUMMARY, None, summary))
+    edits = _edit_texts_by_issue(model_output)
+    seen_keys: set[Any] = set()
+    for issue in model_output.get("issues") or []:
+        if not isinstance(issue, dict):
+            continue
+        key = issue.get("issue_key")
+        seen_keys.add(key)
+        findings.extend(_issue_field_findings(issue, scanner, current_counterparty_name))
+        findings.extend(_edit_findings(edits.get(key, []), key, scanner, current_counterparty_name))
+    for key, texts in edits.items():
+        if key not in seen_keys:
+            findings.extend(_edit_findings(texts, key, scanner, current_counterparty_name))
+    return findings
+
+
+#: How the critic note names a scanned field. A field not listed is named
+#: "a field": the note never echoes an unknown string.
+_FIELD_WORDS = {
+    "counterparty_change_summary": "its change summary",
+    "external_rationale_for_footnote": "its footnote rationale",
+    "internal_rationale_for_footnote": "its internal note",
+    "proposed_replacement_text": "its proposed replacement text",
+    "replacement_scope_note": "its scope note",
+    BLOCK_SEGMENT_INSERT_FIELD: "its edit (inserted text)",
+    BLOCK_OP_NEW_TEXT_FIELD: "its edit (inserted paragraph)",
+}
+
+#: Why, in the critic's terms, by detection category (and by rule id for the
+#: one category two checks share). Fixed text: no gram, no rule description.
+_CATEGORY_WORDS = {
+    CATEGORY_SYSTEM_PROMPT: "repeats wording from your instructions",
+    CATEGORY_PLAYBOOK: "repeats confidential playbook or past-deal wording",
+    CATEGORY_CITATION: "names another deal or a past counterparty",
+    CATEGORY_PRECEDENT_QUOTATION: "quotes a past deal or a former form of ours at length",
+    CATEGORY_CONFIDENTIAL_RATIONALE: "uses internal-strategy phrasing",
+}
+_STANDARD_OUTSIDE_EDIT_WORDS = "quotes our standard clause outside an edit"
+
+#: An issue key the note may print: the v3 schema's own shape ('I1' ...). Any
+#: other value is named "an issue", so no model-chosen string reaches the note.
+_PRINTABLE_ISSUE_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,15}$")
+
+LEAK_CHECK_ADVICE = "reword it in our own language or drop it"
+
+
+def render_early_leak_lines(findings: list[LeakFinding]) -> list[str]:
+    """One fixed-text line per finding for the critic's input (issue #250):
+    which issue, which field, and why, by category -- e.g. "Issue I3, its
+    edit (inserted text): repeats confidential playbook or past-deal wording;
+    reword it in our own language or drop it." Never the matched text: the
+    critic has the playbook and the first reviewer's output already, so the
+    location is enough. Deduplicated, in finding order."""
+    lines: list[str] = []
+    for finding in findings:
+        if finding.target == LEAK_TARGET_SUMMARY:
+            where = "The verdict summary"
+        else:
+            key = finding.issue_key
+            who = f"Issue {key}" if key and _PRINTABLE_ISSUE_KEY.match(key) else "An issue"
+            where = f"{who}, {_FIELD_WORDS.get(finding.field_name, 'a field')}"
+        if finding.rule_id == "standard-clause-ngram":
+            why = _STANDARD_OUTSIDE_EDIT_WORDS
+        else:
+            why = _CATEGORY_WORDS.get(finding.category, "repeats protected wording")
+        line = f"{where}: {why}; {LEAK_CHECK_ADVICE}."
+        if line not in lines:
+            lines.append(line)
+    return lines
+
+
+def _without_issue_edits(model_output: dict[str, Any], drop_keys: set[Any]) -> dict[str, Any]:
+    """`model_output`'s block transcript with every edit authored by
+    `drop_keys` rolled back, on the terms of
+    `redline_generate._prune_proven_transcript` (issue #626): an `insert`
+    goes, a `delete` becomes a `keep` of the same text (the text stays), a
+    patch left with no edit goes, and an inserted block by one of those
+    issues goes. The segments still tile the block's text, so what remains
+    proves against the document exactly as it did."""
+    patches: list[Any] = []
+    for patch in model_output.get("block_patches") or []:
+        if not isinstance(patch, dict):
+            patches.append(patch)
+            continue
+        segments: list[Any] = []
+        for segment in patch.get("segments") or []:
+            if not isinstance(segment, dict) or segment.get("issue_key") not in drop_keys:
+                segments.append(segment)
+                continue
+            if segment.get("op") == "insert":
+                continue
+            kept = {k: v for k, v in segment.items() if k != "issue_key"}
+            kept["op"] = "keep"
+            segments.append(kept)
+        if not any(isinstance(seg, dict) and seg.get("issue_key") for seg in segments):
+            continue
+        patches.append({**patch, "segments": segments})
+    block_ops = [
+        op
+        for op in model_output.get("block_ops") or []
+        if not (isinstance(op, dict) and op.get("issue_key") in drop_keys)
+    ]
+    out = dict(model_output)
+    if "block_patches" in model_output:
+        out["block_patches"] = patches
+    if "block_ops" in model_output:
+        out["block_ops"] = block_ops
+    return out
+
+
+def _withheld_issue(issue: dict[str, Any], findings: list[LeakFinding]) -> dict[str, Any]:
+    """A copy of `issue` with its change withheld: every field a finding
+    names emptied, `proposed_replacement_text` emptied (its edits are gone),
+    and `ISSUE_WITHHELD_KEY` listing the findings' non-substantive facts."""
+    kept = dict(issue)
+    for finding in findings:
+        if finding.field_name in _ISSUE_SCANNED_FIELDS and finding.field_name in kept:
+            kept[finding.field_name] = ""
+    if "proposed_replacement_text" in kept:
+        kept["proposed_replacement_text"] = ""
+    kept[ISSUE_WITHHELD_KEY] = [
+        {"field_name": f.field_name, "category": f.category, "rule_id": f.rule_id} for f in findings
+    ]
+    return kept
+
+
+def drop_leaking_changes(
+    model_output: dict[str, Any],
+    corpus: ConfidentialCorpus,
+    *,
+    review_id: str | None = None,
+    audit_write: AuditWrite | None = None,
+    current_counterparty_name: str | None = None,
+) -> tuple[dict[str, Any], list[LeakFinding]]:
+    """The per-change drop (issue #250, owner decision 2026-12-07): a match
+    that survives to the final check costs only the CHANGE it sits in, not
+    the review. Returns `(output, findings)`.
+
+    The unit is one final issue and everything it authored. For each issue
+    in `issues`, its scanned fields (one by one) and its edits (insert
+    segments and inserted blocks carrying its `issue_key`) are scanned
+    exactly as the gate scans them. On any hit the issue's change is
+    withheld:
+
+      - its edits are rolled back (`_without_issue_edits`), so the document
+        carries none of them;
+      - each field that matched, and `proposed_replacement_text`, is emptied
+        -- never redacted in place, so no partial quotation survives;
+      - the issue STAYS in the review as a flag, marked `ISSUE_WITHHELD_KEY`
+        with the field, category and rule id of each hit (never the text).
+        `redline_generate` lists it in `analysis_report.changes_not_applied`
+        with the reason `leakage_withheld`, which the console's refused-edits
+        note counts ("... could not be applied to the document. Its issue is
+        listed as a flag for you to draft by hand.").
+
+    The reconciler's records of that change are cleared on the same terms:
+    a computed override whose `critic_issue_key` is a withheld issue has its
+    critic side (`OVERRIDE_CRITIC_KEYS`) withheld when it scans dirty, marked
+    `OVERRIDE_CRITIC_WITHHELD_KEY`; a deprecated `added_issues[]` entry with
+    that key has its matching fields emptied.
+
+    What is NOT droppable, and still fails the whole review closed through
+    `run_leakage_gate`, unchanged: the verdict summary; every critic-stated
+    override and every disposition, rationale objection and contested
+    replacement (the critic's own reasoning, which names no delivered change
+    this function can drop alone); a computed override's `reason` and
+    `section_ref`; and any field of an issue this function did not withhold.
+    The cover note is scanned on its own route and is not touched here.
+
+    Writes one `leakage_scan_dropped` audit row per withheld change through
+    `audit_write` when one is given (ids and categories only). Never mutates
+    its input; returns it unchanged, with `[]`, when nothing matched."""
+    issues = model_output.get("issues")
+    if not isinstance(issues, list) or not issues:
+        return model_output, []
+    scanner = LeakageScanner(corpus)
+    edits = _edit_texts_by_issue(model_output)
+    new_issues: list[Any] = []
+    dropped: dict[str, list[LeakFinding]] = {}
+    all_findings: list[LeakFinding] = []
+    for issue in issues:
+        if not isinstance(issue, dict):
+            new_issues.append(issue)
+            continue
+        key = issue.get("issue_key")
+        findings = _issue_field_findings(issue, scanner, current_counterparty_name)
+        findings += _edit_findings(edits.get(key, []), key, scanner, current_counterparty_name)
+        if not findings or not isinstance(key, str):
+            # An issue with no key cannot be tied to its edits; it is left
+            # to the gate, which fails the review closed if it leaks.
+            new_issues.append(issue)
+            continue
+        dropped[key] = findings
+        all_findings.extend(findings)
+        new_issues.append(_withheld_issue(issue, findings))
+        first = findings[0]
+        _write_leakage_audit(
+            audit_write,
+            review_id=review_id,
+            field_name=first.field_name,
+            category=first.category,
+            rule_id=first.rule_id,
+            action="leakage_scan_dropped",
+        )
+    if not dropped:
+        return model_output, []
+
+    out = _without_issue_edits({**model_output, "issues": new_issues}, set(dropped))
+    critic_delta = model_output.get("critic_delta")
+    if isinstance(critic_delta, dict):
+        out["critic_delta"] = _withhold_records_of_dropped_changes(
+            critic_delta, dropped, scanner, current_counterparty_name
+        )
+    return out, all_findings
+
+
+def _withhold_records_of_dropped_changes(
+    critic_delta: dict[str, Any],
+    dropped: dict[str, list[LeakFinding]],
+    scanner: LeakageScanner,
+    current_counterparty_name: str | None,
+) -> dict[str, Any]:
+    """`critic_delta` with the reconciler's records of each dropped change
+    cleared where they carry the leaking text (see `drop_leaking_changes`).
+    Only a COMPUTED override names the final issue it records
+    (`critic_issue_key`); a critic-stated one does not, so it is left to the
+    gate."""
+    new_delta = dict(critic_delta)
+    overrides = critic_delta.get("overrides")
+    if isinstance(overrides, list):
+        new_overrides: list[Any] = []
+        for entry in overrides:
+            if (
+                not isinstance(entry, dict)
+                or entry.get("source") != OVERRIDE_SOURCE_COMPUTED
+                or entry.get("critic_issue_key") not in dropped
+            ):
+                new_overrides.append(entry)
+                continue
+            outcome: ScanOutcome | None = None
+            for key in OVERRIDE_CRITIC_KEYS:
+                outcome = _scan_override_value(entry, key, scanner, current_counterparty_name)
+                if outcome is not None:
+                    break
+            if outcome is None:
+                new_overrides.append(entry)
+                continue
+            kept = {key: value for key, value in entry.items() if key != "critic_issue"}
+            for key in ("critic_value", "critic_edits"):
+                if key in kept:
+                    kept[key] = ""
+            kept[OVERRIDE_CRITIC_WITHHELD_KEY] = {
+                "field_name": outcome.field_name or "",
+                "category": outcome.category or "",
+                "rule_id": outcome.rule_id,
+            }
+            new_overrides.append(kept)
+        new_delta["overrides"] = new_overrides
+    added = critic_delta.get("added_issues")
+    if isinstance(added, list):
+        new_added: list[Any] = []
+        for entry in added:
+            if isinstance(entry, dict) and entry.get("issue_key") in dropped:
+                findings = _issue_field_findings(entry, scanner, current_counterparty_name)
+                if findings:
+                    entry = _withheld_issue(entry, findings)
+            new_added.append(entry)
+        new_delta["added_issues"] = new_added
+    return new_delta
 
 
 # ---------------------------------------------------------------------------

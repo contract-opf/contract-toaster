@@ -137,15 +137,17 @@ LEAKED_RULE_ID, LEAKED_DESCRIPTION = _confidential_rule_description()
 
 
 def _primary_leaky_response() -> str:
-    """A REQUEST_CHANGE result identical to #259's, except that the
-    counterparty-facing footnote rationale quotes the playbook's confidential
-    hard-rejection description verbatim -- the shape the gate exists to catch.
+    """A REQUEST_CHANGE result identical to #259's, except that the verdict
+    summary quotes the playbook's confidential hard-rejection description
+    verbatim -- the shape the gate exists to catch.
 
-    `verdict_summary` is deliberately CLEAN so the block is attributed to
-    `external_rationale_for_footnote`: `scan_model_output` returns the first
-    detection in scan order (verdict_summary, then issues), and a field
-    attribution that came from the summary would prove nothing about
-    per-issue field attribution.
+    Issue #250 (owner decision 2026-12-07) moved the leak here from
+    `external_rationale_for_footnote`: a per-issue field that leaks now costs
+    only that issue's change (`leakage_scan.drop_leaking_changes`), so it no
+    longer ends the review. The verdict summary cannot be dropped alone, so
+    it still fails the whole review closed, which is the path this file
+    pins. The issue's own fields are CLEAN, so the attribution can only have
+    come from the summary.
     """
     return json.dumps(
         {
@@ -161,9 +163,7 @@ def _primary_leaky_response() -> str:
                         "Counterparty removed the liability cap from Section 8."
                     ),
                     "decision": "REQUEST_CHANGE",
-                    "external_rationale_for_footnote": (
-                        f"This change is not acceptable to us. {LEAKED_DESCRIPTION}"
-                    ),
+                    "external_rationale_for_footnote": ("This change is not acceptable to us."),
                     "playbook_topic_id": "limitation-of-liability",
                     "internal_precedent_citation": None,
                     "provenance": "model",
@@ -171,10 +171,9 @@ def _primary_leaky_response() -> str:
             ],
             # Issue #627: the same edit as a block transcript, addressed to
             # the canonical planted draft every consumer of this fixture
-            # family builds (`dts._canonical_planted_draft`). The leak stays
-            # where it was -- in `external_rationale_for_footnote` -- so the
-            # gate still has to attribute the block to that field, which is
-            # what this file is about.
+            # family builds (`dts._canonical_planted_draft`). The leak is in
+            # the verdict summary (issue #250), so the gate has to attribute
+            # the block to that field, which is what this file is about.
             "block_patches": [
                 {
                     "block_id": dts._block_id_for_text(
@@ -198,7 +197,7 @@ def _primary_leaky_response() -> str:
             "critic_delta": None,
             "verdict_summary": (
                 "One issue identified in Section 8 requiring attention "
-                "before your organization can accept this draft."
+                f"before your organization can accept this draft. {LEAKED_DESCRIPTION}"
             ),
         }
     )
@@ -312,22 +311,20 @@ class TestLeakageDiagnosisIsPersisted(unittest.TestCase):
     def test_the_row_names_the_detector_that_fired(self) -> None:
         self.assertEqual(self.pipeline.row.get("leakage_category"), leakage_scan.CATEGORY_PLAYBOOK)
         self.assertEqual(self.pipeline.row.get("leakage_rule_id"), "playbook-ngram")
-        self.assertEqual(
-            self.pipeline.row.get("leakage_field_name"), "external_rationale_for_footnote"
-        )
+        self.assertEqual(self.pipeline.row.get("leakage_field_name"), "verdict_summary")
 
     def test_the_analysis_artifact_names_the_detector_that_fired(self) -> None:
         analysis = self.pipeline.analysis
         self.assertEqual(analysis["leakage_category"], leakage_scan.CATEGORY_PLAYBOOK)
         self.assertEqual(analysis["leakage_rule_id"], "playbook-ngram")
-        self.assertEqual(analysis["leakage_field_name"], "external_rationale_for_footnote")
+        self.assertEqual(analysis["leakage_field_name"], "verdict_summary")
 
     def test_the_admin_diagnostics_route_serves_the_detector(self) -> None:
         row = self.pipeline.diagnostics_row()
         self.assertEqual(row["reason"], "leakage_detected")
         self.assertEqual(row["leakage_category"], leakage_scan.CATEGORY_PLAYBOOK)
         self.assertEqual(row["leakage_rule_id"], "playbook-ngram")
-        self.assertEqual(row["leakage_field_name"], "external_rationale_for_footnote")
+        self.assertEqual(row["leakage_field_name"], "verdict_summary")
 
     def test_the_category_is_one_of_the_scanners_own_constants(self) -> None:
         """Not free text: an operator branching on this value, and the
