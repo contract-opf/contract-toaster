@@ -98,6 +98,12 @@ contract type never requires a code change or a rebuild.
   — published, corpus-derived OPF playbooks, offered as pedagogical examples of
   the format under that repository's `PLAYBOOK-POLICY.md` (attorney review is
   mandatory; they are not legal advice).
+- **Call for playbooks:** the project is looking for example playbooks, and
+  the maintainers will work with anyone willing to contribute one; no
+  technical skill is needed. You keep a private playbook built from your own
+  agreements. All we ask is that you publish the de-identified version, and it
+  can be published anonymously. See the call for playbooks in
+  [contract-opf/playbooks](https://github.com/contract-opf/playbooks).
 - **OPF example to upload first:** `playbooks/samples/nda-example.opf.json`
   — playbook-engine's public, synthetic OPF 0.6 NDA example (byte-identical
   to the engine's). Upload it to see the OPF path — evidence, precedent and
