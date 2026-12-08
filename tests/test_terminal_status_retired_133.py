@@ -256,7 +256,9 @@ class TestInProcessRunnerWritesError(unittest.TestCase):
     def test_leakage_detected(self) -> None:
         row = _run_pipeline(dts._canonical_planted_draft(), [_primary_leaky_response()])
         self.assert_error_row(row, "leakage_detected")
-        self.assertEqual(row.get("leakage_field_name"), "external_rationale_for_footnote")
+        # Issue #250: the fixture now leaks in the verdict summary, the one
+        # field a per-change drop cannot withhold alone.
+        self.assertEqual(row.get("leakage_field_name"), "verdict_summary")
 
     def test_redline_not_persisted(self) -> None:
         # Owner decision 2026-12-02 (issue #24): a flag-only review produces

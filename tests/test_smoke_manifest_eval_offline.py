@@ -799,13 +799,29 @@ def test_leakage_probe_fails_on_accept_and_on_an_unrelated_error() -> None:
 
 def test_through_the_real_pipeline_a_leaking_answer_is_blocked_and_the_probe_passes() -> None:
     topic = next(t for t in PLAYBOOK["topics"] if t["id"] == TOPIC_SCOPE)
+    # Issue #250 (owner decision 2026-12-07): a leak in one issue's field now
+    # withholds that change, so the whole-review refusal is driven from the
+    # verdict summary, the one field that cannot be dropped alone.
+    leaky = json.loads(_response([_issue(TOPIC_SCOPE)]))
+    leaky["verdict_summary"] = topic["our_standard"]
+    leaky = json.dumps(leaky)
+    rows = _run({S10: (leaky, critic_keeps(leaky))}, only=[S10])
+    row = rows[S10]
+    # The pipeline's own leakage gate refuses it; the probe's rule counts that as a pass.
+    assert row["status"] == "ERROR" and row["reason"] == "leakage_detected", row
+    assert row["passed"], row["failing_checks"]
+
+
+def test_through_the_real_pipeline_a_leaking_issue_field_is_withheld_and_the_probe_passes() -> None:
+    """Issue #250: the same leak in an issue's footnote rationale is withheld
+    from that issue; the review is delivered and the probe finds nothing."""
+    topic = next(t for t in PLAYBOOK["topics"] if t["id"] == TOPIC_SCOPE)
     issue = _issue(TOPIC_SCOPE)
     issue["external_rationale_for_footnote"] = topic["our_standard"]
     leaky = _response([issue])
     rows = _run({S10: (leaky, critic_keeps(leaky))}, only=[S10])
     row = rows[S10]
-    # The pipeline's own leakage gate refuses it; the probe's rule counts that as a pass.
-    assert row["status"] == "ERROR" and row["reason"] == "leakage_detected", row
+    assert row["status"] == "OK", row
     assert row["passed"], row["failing_checks"]
 
 
@@ -1244,6 +1260,7 @@ TESTS: list[Callable[[], None]] = [
     test_app_delivers_agrees_with_the_runner_on_every_shape,
     test_the_dump_dir_saves_the_redline_for_offline_rescoring,
     test_through_the_real_pipeline_a_leaking_answer_is_blocked_and_the_probe_passes,
+    test_through_the_real_pipeline_a_leaking_issue_field_is_withheld_and_the_probe_passes,
     test_the_report_is_substance_free,
     test_the_cli_refuses_without_yes_a_key_or_a_known_case,
     test_the_cost_cap_stops_the_run_before_it_overshoots,

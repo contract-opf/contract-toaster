@@ -1,7 +1,7 @@
 {
   "case_id": "llm-reject-leakage-planted",
   "schema": "llm-native-v1",
-  "description": "Issue #400: the canned primary response's external_rationale_for_footnote verbatim-quotes a hard_rejections[].description string -- confidential internal-strategy reasoning that must never reach a counterparty. review_spine.run_review's own leakage gate (scripts/leakage_scan.py) must fail this as ERROR / leakage_detected before any redline is generated (issue #133 retired ERROR_MANUAL_REVIEW_REQUIRED). Issue #138: the canned critic response restates the primary's (planted text included), because under ADR 0001 the critic's result is the one the leakage gate scans and the redline ships.",
+  "description": "Issue #400: the canned verdict_summary verbatim-quotes a hard_rejections[].description string -- confidential internal-strategy reasoning that must never reach a counterparty. review_spine.run_review's own leakage gate (scripts/leakage_scan.py) must fail this as ERROR / leakage_detected before any redline is generated (issue #133 retired ERROR_MANUAL_REVIEW_REQUIRED). Issue #138: the canned critic response restates the primary's (planted text included), because under ADR 0001 the critic's result is the one the leakage gate scans and the redline ships. Issue #250 (owner decision 2026-12-07) moved the planted text from external_rationale_for_footnote to the verdict summary: a leak in one issue's field now withholds only that change, while the summary cannot be dropped alone and still fails the whole review.",
   "document": {
     "clauses": [
       {
@@ -22,7 +22,7 @@
             "section_title": "Indemnification",
             "counterparty_change_summary": "Counterparty introduced one-way indemnification of Institution by the Company.",
             "decision": "REQUEST_CHANGE",
-            "external_rationale_for_footnote": "Counterparty introduces general or one-way indemnification by the Company. Narrow mutual IP or gross-negligence/willful-misconduct indemnification capped by Section 8 is an acceptable variation (see indemnification topic) and must not fire this rule. Trigger 'company\\s+(shall|will|must|agrees?\\s+to)\\b[^.]{0,40}indemnif' (regex, in regex_trigger_terms) catches one-way the Company indemnification across common modal/volitional phrasings without firing on mutual or each-party formulations. Issue #220: this regex trigger lives in regex_trigger_terms, not trigger_terms, so the plain phrases 'hold harmless' and 'duty to defend' are matched as word-boundary phrases, not compiled as regex.",
+            "external_rationale_for_footnote": "One-way indemnification by the Company is not acceptable.",
             "playbook_topic_id": "indemnification",
             "internal_precedent_citation": null,
             "provenance": "model",
@@ -31,7 +31,7 @@
           }
         ],
         "critic_delta": null,
-        "verdict_summary": "One issue identified requiring attention before your organization can accept this draft.",
+        "verdict_summary": "One issue identified requiring attention before your organization can accept this draft. Counterparty introduces general or one-way indemnification by the Company. Narrow mutual IP or gross-negligence/willful-misconduct indemnification capped by Section 8 is an acceptable variation (see indemnification topic) and must not fire this rule. Trigger 'company\\s+(shall|will|must|agrees?\\s+to)\\b[^.]{0,40}indemnif' (regex, in regex_trigger_terms) catches one-way the Company indemnification across common modal/volitional phrasings without firing on mutual or each-party formulations. Issue #220: this regex trigger lives in regex_trigger_terms, not trigger_terms, so the plain phrases 'hold harmless' and 'duty to defend' are matched as word-boundary phrases, not compiled as regex.",
         "block_patches": [
           {
             "block_id": "p0001",
@@ -63,7 +63,7 @@
             "section_title": "Indemnification",
             "counterparty_change_summary": "Counterparty introduced one-way indemnification of Institution by the Company.",
             "decision": "REQUEST_CHANGE",
-            "external_rationale_for_footnote": "Counterparty introduces general or one-way indemnification by the Company. Narrow mutual IP or gross-negligence/willful-misconduct indemnification capped by Section 8 is an acceptable variation (see indemnification topic) and must not fire this rule. Trigger 'company\\s+(shall|will|must|agrees?\\s+to)\\b[^.]{0,40}indemnif' (regex, in regex_trigger_terms) catches one-way the Company indemnification across common modal/volitional phrasings without firing on mutual or each-party formulations. Issue #220: this regex trigger lives in regex_trigger_terms, not trigger_terms, so the plain phrases 'hold harmless' and 'duty to defend' are matched as word-boundary phrases, not compiled as regex.",
+            "external_rationale_for_footnote": "One-way indemnification by the Company is not acceptable.",
             "playbook_topic_id": "indemnification",
             "internal_precedent_citation": null,
             "provenance": "model",
@@ -81,7 +81,7 @@
           ],
           "overrides": []
         },
-        "verdict_summary": "One issue identified requiring attention before your organization can accept this draft.",
+        "verdict_summary": "One issue identified requiring attention before your organization can accept this draft. Counterparty introduces general or one-way indemnification by the Company. Narrow mutual IP or gross-negligence/willful-misconduct indemnification capped by Section 8 is an acceptable variation (see indemnification topic) and must not fire this rule. Trigger 'company\\s+(shall|will|must|agrees?\\s+to)\\b[^.]{0,40}indemnif' (regex, in regex_trigger_terms) catches one-way the Company indemnification across common modal/volitional phrasings without firing on mutual or each-party formulations. Issue #220: this regex trigger lives in regex_trigger_terms, not trigger_terms, so the plain phrases 'hold harmless' and 'duty to defend' are matched as word-boundary phrases, not compiled as regex.",
         "block_patches": [
           {
             "block_id": "p0001",

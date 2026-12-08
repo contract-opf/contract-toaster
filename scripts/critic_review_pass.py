@@ -309,6 +309,7 @@ def run_critic_pass(
     hard_ledger: Sequence[dict[str, Any]] | None = None,
     dossiers: Sequence[dict[str, Any]] | None = None,
     known_topic_ids: Optional[Any] = None,  # noqa: UP045
+    leak_check_lines: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Run the adversarial critic pass end-to-end (data-flow step 16, critic
     half).
@@ -457,6 +458,15 @@ def run_critic_pass(
     `"dossiers": {"sent": [...], "dropped_over_budget": [...]}` (clause ids
     only). Empty or `None` changes nothing: the prompt is byte-identical to
     a review with no dossiers.
+
+    `leak_check_lines` (issue #250, owner decision 2026-12-07; default
+    `None`): the early leakage check's findings on the first reviewer's
+    output, as fixed-text lines (`leakage_scan.render_early_leak_lines`:
+    an issue id, a field and a category, never the matched wording),
+    rendered after the ledger (`pp.render_critic_leak_check_block`). No
+    extra model call: it is a note in this pass's input. Empty or `None`
+    changes nothing: the prompt is byte-identical to a review whose first
+    pass was clean.
     """
     _model_client.enforce_single_region_native_model_id(model_id)
     ledger_entries = list(hard_ledger or ())
@@ -531,6 +541,7 @@ def run_critic_pass(
         notes_mode=notes_mode,
     )
     hard_ledger_text = _hard_ledger.render_critic_ledger_block(ledger_entries)
+    leak_check_text = pp.render_critic_leak_check_block(list(leak_check_lines or ()))
 
     def _user_content(selected: Sequence[dict[str, Any]]) -> "str | list[dict[str, Any]]":  # noqa: UP037
         return pp.assemble_user_content_critic(
@@ -539,6 +550,7 @@ def run_critic_pass(
             prompt_caching_enabled=prompt_caching_enabled,
             request_control_text=request_control_text,
             hard_ledger_text=hard_ledger_text,
+            leak_check_text=leak_check_text,
             dossier_text=pp.render_critic_dossiers_block(
                 _critic_dossiers.render_dossier_lines(selected)
             ),

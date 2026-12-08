@@ -230,6 +230,14 @@ REASON_ISSUE_CHANGESET_FAILED = "issue_changeset_failed"
 #: stage, and text a pen rule forbids must not reach the document.
 REASON_DERIVED_REPLACEMENT_TEXT_REJECTED = "derived_replacement_text_rejected"
 
+#: Per-ENTRY reason for an issue whose change the leakage scan's per-change
+#: drop withheld (issue #250, owner decision 2026-12-07:
+#: `leakage_scan.drop_leaking_changes`): its edits were rolled back and the
+#: fields that repeated protected wording emptied before stage 5. Listed with
+#: `patch_reasons` (field name and category only, never text) so the
+#: console's refused-edits note counts it; the attorney drafts it by hand.
+REASON_LEAKAGE_WITHHELD = "leakage_withheld"
+
 #: The separator `derived_replacement_text_by_issue` joins one issue's
 #: several insert texts with. A single space, so the common case -- one
 #: issue, one insertion -- is EXACTLY the inserted text with nothing added,
@@ -995,6 +1003,32 @@ def _labelled_flag_only_reason(issue: dict[str, Any]) -> str:
     return issue.get(_rte.REPLACEMENT_TEXT_OUTCOME_FIELD) or REASON_LEGACY_UNLABELLED_FLAG_ONLY
 
 
+def _unedited_issue_entry(issue: dict[str, Any]) -> dict[str, Any]:
+    """The flag-only entry of an issue that carries no edit. An issue whose
+    change the leakage scan withheld (issue #250,
+    `leakage_scan.ISSUE_WITHHELD_KEY`) is a REFUSED change, not a deliberate
+    flag: it is listed as `REASON_LEAKAGE_WITHHELD` with `patch_reasons`
+    naming each field and category (never the text), so the console's
+    refused-edits note counts it. Every other one keeps its own #585 label."""
+    withheld = issue.get(leakage_scan.ISSUE_WITHHELD_KEY)
+    if not withheld:
+        return _flag_only_entry(issue, _labelled_flag_only_reason(issue))
+    return _flag_only_entry(
+        issue,
+        REASON_LEAKAGE_WITHHELD,
+        patch_reasons=[
+            {
+                "issue_key": issue.get("issue_key"),
+                "reason": REASON_LEAKAGE_WITHHELD,
+                "field_name": entry.get("field_name"),
+                "category": entry.get("category"),
+            }
+            for entry in withheld
+            if isinstance(entry, dict)
+        ],
+    )
+
+
 def generate_redline(
     *,
     reconciled_result: dict[str, Any],
@@ -1110,7 +1144,7 @@ def generate_redline(
     # the LABELLED reason a caller would otherwise have to re-derive from
     # `reconciled_result["issues"]` itself (issue #585 finding 2).
     issues = reconciled_result.get("issues") or []
-    flag_only = [_flag_only_entry(issue, _labelled_flag_only_reason(issue)) for issue in issues]
+    flag_only = [_unedited_issue_entry(issue) for issue in issues]
     return {
         "status": "OK",
         "decision": "REQUEST_CHANGE",
@@ -1624,6 +1658,13 @@ WITHHELD_REVIEWER_VERSION_NOTE = (
     "withheld: it repeated confidential material, so it is not reproduced here."
 )
 
+#: The same, for the critic's side of a computed override whose change the
+#: per-change drop withheld (issue #250, `leakage_scan.drop_leaking_changes`):
+#: the change is not in the document, and its text is not reproduced.
+WITHHELD_CRITIC_VERSION_NOTE = (
+    "withheld: it repeated confidential material, so it was not applied and is not reproduced here."
+)
+
 
 def _critic_delta_internal_notes(critic_delta: Any) -> list[dict[str, Any]]:
     """Every critic override in `critic_delta.overrides`, explained in full,
@@ -1705,6 +1746,9 @@ def _critic_delta_internal_notes(critic_delta: Any) -> list[dict[str, Any]]:
                 if isinstance(value, str) and value.strip()
             ]
             replaced_with = _describe_rendered_edits(entry.get("critic_edits"))
+            # Issue #250: the change was withheld by the per-change drop.
+            if entry.get(leakage_scan.OVERRIDE_CRITIC_WITHHELD_KEY):
+                replaced_with = WITHHELD_CRITIC_VERSION_NOTE
             reason = " ".join(reasons) or reason
             text = (
                 f"Critic added an issue the reviewer did not raise, at {where}. "
@@ -1729,6 +1773,10 @@ def _critic_delta_internal_notes(critic_delta: Any) -> list[dict[str, Any]]:
             # rather than describe the emptied value as "nothing".
             if entry.get(leakage_scan.OVERRIDE_WITHHELD_KEY):
                 proposed = WITHHELD_REVIEWER_VERSION_NOTE
+            # Issue #250: the critic's change itself was withheld by the
+            # per-change drop (`leakage_scan.drop_leaking_changes`).
+            if entry.get(leakage_scan.OVERRIDE_CRITIC_WITHHELD_KEY):
+                replaced_with = WITHHELD_CRITIC_VERSION_NOTE
             text = (
                 f"Critic override on {what} for {where}. Reviewer proposed: {proposed} "
                 f"Critic replaced with: {replaced_with}"
@@ -2554,7 +2602,7 @@ def generate_redline_from_blocks(
         elif issue_key not in by_issue:
             # A TRUE flag-only issue: the model authored no edit for it at
             # all. Same #585 labelling the quote path gives it.
-            all_flag_only.append(_flag_only_entry(issue, _labelled_flag_only_reason(issue)))
+            all_flag_only.append(_unedited_issue_entry(issue))
 
     has_attempted_failure = bool(changeset_failures or edit_failures or pen_failures)
     analysis_report = (

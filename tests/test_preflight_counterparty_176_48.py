@@ -606,8 +606,23 @@ def _affiliate_doc() -> bytes:
     )
 
 
+def _withheld(result: dict[str, Any]) -> bool:
+    """Issue #250 (owner decision 2026-12-07): a match in one issue's field
+    withholds that issue's change instead of failing the review."""
+    return result["status"] == "OK" and any(
+        finding.get(leakage_scan.ISSUE_WITHHELD_KEY) for finding in result.get("findings") or []
+    )
+
+
 def _blocked(result: dict[str, Any]) -> bool:
-    return result["status"] == "ERROR" and result.get("reason") == "leakage_detected"
+    """The note did not reach the reviewer: the review failed closed or,
+    since #250, the issue carrying the note was withheld."""
+    failed = result["status"] == "ERROR" and result.get("reason") == "leakage_detected"
+    return failed or _withheld(result)
+
+
+def _delivered(result: dict[str, Any]) -> bool:
+    return result["status"] == "OK" and not _withheld(result)
 
 
 class TestEndToEnd(unittest.TestCase):
@@ -615,7 +630,7 @@ class TestEndToEnd(unittest.TestCase):
         # The #174 cases, unchanged: plain doc blocks, repeat negotiation
         # delivers, another past party's name still blocks.
         self.assertTrue(_blocked(_run(_docx(with_indemnity=False), _OWN_NOTE)))
-        self.assertEqual(_run(_repeat_doc(), _OWN_NOTE)["status"], "OK")
+        self.assertTrue(_delivered(_run(_repeat_doc(), _OWN_NOTE)))
         self.assertTrue(_blocked(_run(_repeat_doc(), _OTHER_NOTE)))
 
     def test_the_current_counterpartys_own_name_is_delivered_and_a_past_ones_still_blocks(self):
@@ -626,21 +641,22 @@ class TestEndToEnd(unittest.TestCase):
                     "detected_counterparty_is_guess": guess,
                 }
                 own = _run(_repeat_doc(), _OWN_NOTE, **kwargs)
-                self.assertEqual(own["status"], "OK", (own["status"], own.get("reason")))
+                self.assertTrue(_delivered(own), (own["status"], own.get("reason")))
                 self.assertTrue(_blocked(_run(_repeat_doc(), _OTHER_NOTE, **kwargs)))
 
     def test_a_confident_detection_closes_the_role_blind_residual(self):
         # The document names Gamma as an affiliate. Stand-in (no detection,
         # or a guess): Gamma's name is dropped and may be cited.
-        self.assertEqual(_run(_affiliate_doc(), _OTHER_NOTE)["status"], "OK")
-        self.assertEqual(
-            _run(
-                _affiliate_doc(),
-                _OTHER_NOTE,
-                detected_counterparty_name=_CURRENT,
-                detected_counterparty_is_guess=True,
-            )["status"],
-            "OK",
+        self.assertTrue(_delivered(_run(_affiliate_doc(), _OTHER_NOTE)))
+        self.assertTrue(
+            _delivered(
+                _run(
+                    _affiliate_doc(),
+                    _OTHER_NOTE,
+                    detected_counterparty_name=_CURRENT,
+                    detected_counterparty_is_guess=True,
+                )
+            )
         )
         # A confident detection of the real counterparty blocks it, and still
         # delivers the counterparty's own name.
@@ -649,7 +665,7 @@ class TestEndToEnd(unittest.TestCase):
             "detected_counterparty_is_guess": False,
         }
         self.assertTrue(_blocked(_run(_affiliate_doc(), _OTHER_NOTE, **confident)))
-        self.assertEqual(_run(_affiliate_doc(), _OWN_NOTE, **confident)["status"], "OK")
+        self.assertTrue(_delivered(_run(_affiliate_doc(), _OWN_NOTE, **confident)))
 
     def test_a_detected_name_the_document_does_not_carry_exempts_nothing(self):
         for guess in (True, False):
@@ -692,7 +708,7 @@ class TestEndToEnd(unittest.TestCase):
             _OWN_NOTE,
             current_counterparty_name="Epsilon Systems, Inc.",
         )
-        self.assertEqual(result["status"], "OK")
+        self.assertTrue(_delivered(result))
 
 
 # ---------------------------------------------------------------------------

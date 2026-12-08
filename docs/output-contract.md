@@ -1310,7 +1310,7 @@ as its response keys — the rename is a storage-layer fact, not an API one. See
 | `counterparty_change_summary` | Reviewer UI (per-issue summary) | Yes | `external` |
 | `proposed_replacement_text` | Generated `.docx` redline | Yes | `external` |
 | `critic_delta.contested_replacements[].critic_objection` / `.critic_suggested_replacement` | Admin view; reviewer detail view; internal `.docx` footnotes in the `internal`/`both` notes modes (#132) | Yes | `external` |
-| `critic_delta.contested_replacements[].primary_replacement_text` | The critic's restatement of the wording it contests: the result's `critic_delta` (no view renders it); internal `.docx` footnotes in the `internal`/`both` notes modes (#132) | Yes (replacement-text class, like `critic_suggested_replacement`) | `external` |
+| `critic_delta.contested_replacements[].primary_replacement_text` | The critic's restatement of the wording it contests: the result's `critic_delta` (no view renders it); internal `.docx` footnotes in the `internal`/`both` notes modes (#132) | Yes (replacement-text class, like `critic_suggested_replacement`). A hit withholds it rather than failing the review, as `primary_value` (#250, see below) | `external` |
 | `critic_delta.rationale_objections[].objection` | The analysis artifact and `get_review_detail`'s `critic_delta` only: no view renders it, and since #140 the internal footnotes render `overrides` instead | Yes | `internal` (owner decision 2026-12-02, issue #24) |
 | `critic_delta.contested_replacements[].section_ref`, `critic_delta.rationale_objections[].section_ref`, `critic_delta.added_issues[].section_ref` / `.section_title` | Admin view; reviewer detail view; internal `.docx` footnotes in the `internal`/`both` notes modes, where each note names its section (#132) | Yes (locators — see below) | `external` |
 | `critic_delta.added_issues[]` | Admin view; reviewer detail view; internal `.docx` footnotes in the `internal`/`both` notes modes (#132) | Yes (each scanned as a primary issue) | `external` (per field, as above) |
@@ -1334,7 +1334,54 @@ withheld …" (`redline_generate.WITHHELD_REVIEWER_VERSION_NOTE`), and the revie
 the one place the gate withholds instead of failing the whole review. It never applies to a field the
 review delivers or to the critic's side of an override (`critic_value`, `critic_edits`,
 `critic_issue`, `reason`, `section_ref`), which still fail the review closed, and the channels and
-rulesets are unchanged.
+rulesets are unchanged. Since issue #250 the deprecated `contested_replacements[]` entry's
+`primary_replacement_text` (the critic's restatement of the first reviewer's wording) is withheld the
+same way, with the same marker. No audit row is written on a real review: `run_review` has no
+`audit_write` to pass, so the record is the `primary_withheld` marker, which persists with
+`critic_delta`, and a log line with the review id (the #238 text claimed a row; #250 corrected it).
+
+### The leak check runs early and fails softly (owner decision 2026-12-07, issue #250)
+
+Every leak failure measured in test runs was a false alarm, most likely the counterparty's own past
+wording reappearing in their new draft. The owner decided three changes; the channels, rulesets and
+checks above are otherwise unchanged.
+
+1. **Early check, before the critic.** `review_spine.run_review` scans the first reviewer's output
+   with the same corpus and rulesets (`leakage_scan.early_leak_findings`: the verdict summary, each
+   issue's scanned fields one by one, each issue's edits) and tells the critic, in a fixed-text block
+   after the ledger (`primary_review_pass.render_critic_leak_check_block`), which issue, field and
+   category to reword or drop, e.g. "Issue I3, its edit (inserted text): repeats confidential
+   playbook or past-deal wording; reword it in our own language or drop it." The matched wording is
+   never in the note, the log line or any delivered field; an issue key that is not the schema's own
+   shape is printed as "An issue". No model call is added. A clean first pass sends the critic the
+   same prompt as before.
+2. **In-document exemption.** A precedent or past-deal text (a digest signed variant, exemplar,
+   refused ask or changed opening; an `evidence.precedent[]` text; a dossier excerpt; a former form of
+   ours) that the document under review carries **whole**, compared in the scanner's normal form,
+   counts as a leak on no check (`leakage_scan.without_wording_the_document_carries`, which also does
+   the #174 name narrowing). A confidential-posture text — posture prose, a Floor or manifest rule, a
+   dossier floor rule, a why-changed note, our standard or a fallback — is never exempt, even where the
+   document carries it, and a text that is both is treated as posture
+   (`ConfidentialCorpus.document_exemptable_texts`). A partial overlap exempts nothing.
+3. **Per-change drop.** After the critic and the #238 step, `leakage_scan.drop_leaking_changes`
+   scans each final issue and its edits. On a hit the issue's change is withheld: its edits are rolled
+   back (an insert goes, a delete becomes a keep), every matching field and `proposed_replacement_text`
+   are emptied, and the issue stays as a flag marked `leakage_withheld: [{field_name, category,
+   rule_id}]`. It is listed in `analysis_report.changes_not_applied` with the reason
+   `leakage_withheld` and `patch_reasons` (field and category, never text), so the console's
+   refused-edits note counts it ("… could not be applied to the document. Its issue is listed as a
+   flag for you to draft by hand."). A computed override recording that change has its critic side
+   withheld (`critic_withheld`), and its internal note says so
+   (`redline_generate.WITHHELD_CRITIC_VERSION_NOTE`). The rest of the review is delivered.
+
+**What still fails the whole review closed** (`run_leakage_gate`, unchanged): a system-prompt
+(check 1) hit anywhere, including in one issue's field or edit — an echo of our own instructions is
+the signature of a prompt injection, which taints the review's other edits, so it is never dropped
+per change (#251 review); the verdict summary;
+every critic-stated override, disposition, rationale objection and contested replacement on the
+critic's side; a computed override's `reason` and `section_ref`; and any field this step could not
+tie to one issue. The cover note is scanned on its own route and is untouched. Short text stays exempt
+as #44 built it.
 
 The `critic_delta` rows are enumerated field by field rather than summarised as one line, because
 the summary is what hid issue #517: the table said "`critic_delta` rationale / contested
@@ -1387,8 +1434,11 @@ Until #522 closed it, this was a real gap in the other direction: #516's narrati
 
 The two rulesets, and the categories that are dormant in production because retrieval was retired, are in [docs/threat-model.md → Model output leakage](threat-model.md#model-output-leakage).
 
-A positive leakage detection on **any** of these fields fails the review as `ERROR` /
-`leakage_detected` regardless of which path (ACCEPT or REQUEST_CHANGE) the review is on.
+A positive leakage detection on any of these fields fails the review as `ERROR` /
+`leakage_detected` regardless of which path (ACCEPT or REQUEST_CHANGE) the review is on, with two
+exceptions that withhold instead: the first reviewer's superseded version (#238), and, since the
+owner decision of 2026-12-07 (#250), a match a per-change drop can tie to one issue, which withholds
+only that issue's change ([The leak check runs early and fails softly](#the-leak-check-runs-early-and-fails-softly-owner-decision-2026-12-07-issue-250)).
 The ACCEPT path is not a bypass of the scan: a `verdict_summary` that contains a verbatim playbook
 fragment or a system-prompt token fails the review rather than being rendered in the UI.
 
@@ -1478,7 +1528,7 @@ version the review's lineage records. The **leakage scan** (a distinct pipeline 
 [docs/threat-model.md → Model output leakage](threat-model.md#model-output-leakage)) blocks the classes
 listed in `output_format.citation_rules.forbid_in_external_output` across all human-surfaced fields;
 a positive detection fails the review (`ERROR` / `leakage_detected`) rather than emitting a
-document. Replacement text is bounded by the topic's `replacement_text` constraints (mode, `max_chars`,
+document, unless it sits in one issue's change, which is withheld alone (#250). Replacement text is bounded by the topic's `replacement_text` constraints (mode, `max_chars`,
 `must_not_introduce`) — enforced as a pure post-validation function,
 `scripts/replacement_text_enforcement.check_replacement_text` (issue #216), called with the topic
 looked up by `playbook_topic_id` and the issue's `proposed_replacement_text`. `must_not_introduce` is

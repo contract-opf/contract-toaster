@@ -410,19 +410,30 @@ def _run(docx: bytes, note: str) -> dict[str, Any]:
 
 def test_a_name_the_document_under_review_carries_is_delivered() -> None:
     epsilon = "We ask Epsilon Systems to restore our confidentiality position."
+
+    # Issue #250 (owner decision 2026-12-07): a held name in one issue's
+    # field now withholds that field and the issue's change, rather than
+    # ending the review. "Blocked" below means exactly that.
+    def _withheld_for_name(result: dict, name: str) -> bool:
+        findings = result["findings"]
+        marks = findings[0].get(leakage_scan.ISSUE_WITHHELD_KEY) or []
+        return (
+            result["status"] == "OK"
+            and any(mark["rule_id"] == _NAME for mark in marks)
+            and name not in json.dumps(findings)
+        )
+
     plain = _run(_docx(with_indemnity=False), epsilon)
-    assert plain["status"] == "ERROR" and plain["reason"] == "leakage_detected", (
-        plain["status"],
-        plain.get("reason"),
-    )
+    assert _withheld_for_name(plain, "Epsilon Systems"), (plain["status"], plain.get("reason"))
     repeat = _run(_docx(with_indemnity=False, extra=_PARTIES), epsilon)
     assert repeat["status"] == "OK", (repeat["status"], repeat.get("reason"))
     assert [f["external_rationale_for_footnote"] for f in repeat["findings"]] == [epsilon]
+    assert leakage_scan.ISSUE_WITHHELD_KEY not in repeat["findings"][0]
     other = _run(
         _docx(with_indemnity=False, extra=_PARTIES),
         "We ask Gamma Holdings to restore our confidentiality position.",
     )
-    assert other["status"] == "ERROR" and other["reason"] == "leakage_detected", other["status"]
+    assert _withheld_for_name(other, "Gamma Holdings"), other["status"]
 
 
 def test_without_names_the_document_carries_narrows_only_the_names() -> None:

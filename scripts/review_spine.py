@@ -134,6 +134,7 @@ repairing a failure mode the pipeline can no longer have.
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence  # noqa: UP035
@@ -159,6 +160,8 @@ import primary_review_pass  # noqa: E402
 import reconciliation  # noqa: E402
 import redline_generate  # noqa: E402
 import review_knowledge  # noqa: E402
+
+_LOG = logging.getLogger(__name__)
 
 STATUS_OK = "OK"
 # Issue #133 (owner decision 2026-09-16): a review never concludes as "manual
@@ -1224,8 +1227,8 @@ def run_review(
     # affiliate, a recited prior agreement) is dropped too, so an external
     # field may then cite that party's past deal: a recorded fail-open
     # residual (`without_names_the_document_carries`, docs/threat-model.md).
-    # `corpus` is first read at stage 5, so narrowing it here covers every
-    # field the leakage gate scans.
+    # `corpus` is first read by the early check after stage 2 (#250), so
+    # narrowing it here covers every field any leakage check scans.
     #
     # Issues #176 / #48: the counterparty the review's PREFLIGHT detected
     # (`detected_counterparty_name`, shown to the reviewer on the preflight
@@ -1246,7 +1249,16 @@ def run_review(
     )
     if not current_counterparty_name:
         current_counterparty_name = carried_counterparty
-    corpus = leakage_scan.without_names_the_document_carries(
+    #
+    # Issue #250 (owner decision 2026-12-07) widens the same narrowing from
+    # names to precedent and past-deal wording: a past deal's or former
+    # form's text the document under review carries WHOLE is the
+    # counterparty's own wording and counts as a leak on no check. A
+    # confidential-posture text (posture prose, a Floor or manifest rule, a
+    # why-changed note, our standard or a fallback) is never exempt
+    # (`without_wording_the_document_carries`, which does the #174/#176 name
+    # narrowing first, unchanged).
+    corpus = leakage_scan.without_wording_the_document_carries(
         corpus,
         document_texts,
         confident_counterparty_name=(
@@ -1371,6 +1383,27 @@ def run_review(
             normalization_notes=normalization_notes,
         )
 
+    # Issue #250 (owner decision 2026-12-07): the early leakage check. The
+    # first reviewer's output is scanned with the same corpus and rulesets as
+    # the gate, BEFORE the critic runs, and the critic is told -- by issue
+    # id, field and category, never the matched wording -- which places to
+    # reword or drop. No model call: a note in the critic's input. Ids and
+    # categories only reach the log.
+    early_leaks = leakage_scan.early_leak_findings(
+        primary_result.get("response"),
+        corpus,
+        current_counterparty_name=current_counterparty_name,
+    )
+    if early_leaks:
+        _LOG.info(
+            "leakage early check: review_id=%s findings=%s",
+            review_id,
+            ",".join(
+                f"{finding.issue_key or finding.target}:{finding.field_name}:{finding.category}"
+                for finding in early_leaks
+            ),
+        )
+
     # Stage 2.5 (issue #40): critic dossier selection, by orchestration and
     # not by a model tool call. Reviewer rule ids (the reviewer's
     # `playbook_topic_id`s) union open hard-ledger rule ids union
@@ -1442,6 +1475,8 @@ def run_review(
         # Issue #40: the selected dossiers, appended after the reviewer's
         # output in the critic's role suffix.
         dossiers=dossier_selection.dossiers,
+        # Issue #250: the early leakage check's note.
+        leak_check_lines=leakage_scan.render_early_leak_lines(early_leaks),
     )
     # Issue #40: the audit record -- what was selected, what the critic pass
     # actually sent, what was dropped over the cap or the budget. Absent
@@ -1626,12 +1661,42 @@ def run_review(
     # and the persisted `critic_delta` all see the withheld record. Every
     # other field, including each override's `critic_value` and `reason`, is
     # still judged by the all-or-nothing gate in stage 5.
+    #
+    # No `audit_write` reaches `run_review` (#242 review): the withholding's
+    # record is the `primary_withheld` marker on the entry, which persists
+    # with `critic_delta`, and the log line below (ids and categories only).
+    withheld_before = reconciled
     reconciled = leakage_scan.withhold_leaking_superseded_values(
         reconciled,
         corpus,
         review_id=review_id,
         current_counterparty_name=current_counterparty_name,
     )
+    if reconciled is not withheld_before:
+        _LOG.info("leakage withheld superseded first-reviewer values: review_id=%s", review_id)
+
+    # Issue #250 (owner decision 2026-12-07): the per-change drop. A match
+    # that survives the critic costs only the change it sits in -- that
+    # issue's edits are rolled back and the matching fields emptied, and the
+    # issue stays as a flag the attorney drafts by hand (listed in
+    # `analysis_report.changes_not_applied` as `leakage_withheld`). The
+    # verdict summary and every field this cannot tie to one change are
+    # still judged by the all-or-nothing gate in stage 5.
+    reconciled, dropped_leaks = leakage_scan.drop_leaking_changes(
+        reconciled,
+        corpus,
+        review_id=review_id,
+        current_counterparty_name=current_counterparty_name,
+    )
+    if dropped_leaks:
+        _LOG.info(
+            "leakage per-change drop: review_id=%s withheld=%s",
+            review_id,
+            ",".join(
+                f"{finding.issue_key}:{finding.field_name}:{finding.category}"
+                for finding in dropped_leaks
+            ),
+        )
 
     # Stage 5: leakage-gated redline generation (issue #26/#83). `redline_docx_bytes`
     # (computed at stage 1 above) is the original upload when there was

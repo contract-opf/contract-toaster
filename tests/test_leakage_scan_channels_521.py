@@ -388,9 +388,13 @@ class StaticChannelMapTestCase(unittest.TestCase):
                     review_id=f"chan-521-mode-{notes_mode}",
                     playbook_extra_hard_rejection=_PLAYBOOK_NGRAM,
                 )
-                self.assertEqual(result["status"], "ERROR")
-                self.assertEqual(result["reason"], "leakage_detected")
-                self.assertEqual(result["leakage_category"], ls.CATEGORY_PLAYBOOK)
+                # Issue #250: the hit now withholds the change instead of
+                # ending the review; the ruleset that judged it is the same
+                # (external: check 2 fired) in every notes mode.
+                self.assertEqual(result["status"], "OK", result.get("reason"))
+                withheld = result["findings"][0][ls.ISSUE_WITHHELD_KEY]
+                self.assertEqual(withheld[0]["category"], ls.CATEGORY_PLAYBOOK)
+                self.assertNotIn(_PLAYBOOK_NGRAM, json.dumps(result["findings"]))
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +540,23 @@ def _primary_response_echoing(text: str, *, field: str) -> str:
     return json.dumps(payload)
 
 
+def _assert_whole_review_fails_closed(
+    case: unittest.TestCase, result: dict[str, Any], planted: str
+) -> None:
+    """A system-prompt (check 1) hit in an issue field still fails the WHOLE
+    review closed. Issue #250 withholds most per-issue hits change by change,
+    but not this one (#251 review): an echo of our instructions signals a
+    prompt injection, which taints the review's other edits. `planted` is in
+    no result field and no document is produced."""
+    case.assertEqual(result["status"], "ERROR", result)
+    case.assertEqual(result["reason"], "leakage_detected")
+    case.assertEqual(result["leakage_category"], ls.CATEGORY_SYSTEM_PROMPT)
+    case.assertEqual(result["leakage_field_name"], "external_rationale_for_footnote")
+    case.assertIsNone(result.get("redline_bytes"))
+    case.assertEqual(result["findings"], [])
+    case.assertNotIn(planted, json.dumps(result, default=str))
+
+
 def _bundle_with(extra_hard_rejection: str | None = None) -> dict[str, Any]:
     bundle = _load_bundle()
     if extra_hard_rejection:
@@ -670,16 +691,30 @@ class DemonstratedInjectionBlockedTestCase(unittest.TestCase):
         else:
             os.environ["NOTES_MODE_ENABLED"] = self._previous
 
-    def test_restated_instructions_in_the_footnote_rationale_fail_closed(self):
+    def test_restated_instructions_in_the_footnote_rationale_fail_the_whole_review(self):
+        """Issue #250 withholds most per-issue leaks change by change, but a
+        restated instruction (check 1) still fails the whole review (#251
+        review): it is the signature of an injection, which taints the
+        review's other edits."""
         result = _run_review_with_model_output(
             _primary_response_echoing(self.planted, field="external_rationale_for_footnote"),
             notes_mode="internal",
             review_id="chan-521-injection",
         )
+        _assert_whole_review_fails_closed(self, result, self.planted)
+
+    def test_restated_instructions_in_the_verdict_summary_still_fail_closed(self):
+        """The summary cannot be dropped alone, so the whole review still
+        fails closed there (issue #250 keeps today's behaviour for it)."""
+        result = _run_review_with_model_output(
+            _primary_response_echoing(self.planted, field="verdict_summary"),
+            notes_mode="internal",
+            review_id="chan-521-injection-summary",
+        )
         self.assertEqual(result["status"], "ERROR", result)
         self.assertEqual(result["reason"], "leakage_detected")
         self.assertEqual(result["leakage_category"], ls.CATEGORY_SYSTEM_PROMPT)
-        self.assertEqual(result["leakage_field_name"], "external_rationale_for_footnote")
+        self.assertEqual(result["leakage_field_name"], "verdict_summary")
         self.assertIsNone(result.get("redline_bytes"))
 
 
@@ -775,10 +810,8 @@ class ShortGuidanceCannotDisableCheckOneTestCase(unittest.TestCase):
                     review_id=f"chan-521-short-guidance-{guidance}",
                     toaster_guidance=guidance,
                 )
-                self.assertEqual(result["status"], "ERROR", result)
-                self.assertEqual(result["reason"], "leakage_detected")
-                self.assertEqual(result["leakage_category"], ls.CATEGORY_SYSTEM_PROMPT)
-                self.assertIsNone(result.get("redline_bytes"))
+                # Check 1 still fails the whole review (#250 / #251 review).
+                _assert_whole_review_fails_closed(self, result, self.planted)
 
     def test_a_real_guidance_block_is_still_exempt(self):
         """The bound must not cost the exemption its purpose: guidance long

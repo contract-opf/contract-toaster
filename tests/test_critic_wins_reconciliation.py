@@ -515,13 +515,22 @@ def test_a_planted_gram_in_a_critic_replacement_is_blocked(failures: list[str]) 
         critic_delta=_delta([("I1", "REVISE")]),
     )
     result = _run(docx_bytes, primary, [critic])
-    if result.get("status") != "ERROR" or result.get("reason") != "leakage_detected":
+    # Issue #250 (owner decision 2026-12-07): the critic's leaking change is
+    # withheld on its own (`leakage_scan.drop_leaking_changes`) rather than
+    # failing the review; it is still the CRITIC's text that is judged, and
+    # it still reaches nothing.
+    findings = result.get("findings") or []
+    marks = (findings[0].get(ls.ISSUE_WITHHELD_KEY) or []) if findings else []
+    if result.get("status") != "OK" or not marks or marks[0]["rule_id"] != "playbook-ngram":
         failures.append(
-            "[5a] a playbook gram in the CRITIC's replacement must be blocked; got "
-            f"status={result.get('status')!r} reason={result.get('reason')!r}"
+            "[5a] a playbook gram in the CRITIC's replacement must be withheld; got "
+            f"status={result.get('status')!r} reason={result.get('reason')!r} marks={marks!r}"
         )
-    if result.get("redline_bytes") is not None or result.get("critic_delta"):
-        failures.append("[5b] a leakage block surfaces no redline and no critic_delta")
+    surfaced = json.dumps(
+        {key: value for key, value in result.items() if key != "redline_bytes"}, default=str
+    )
+    if result.get("redline_bytes") is not None or leaked in surfaced:
+        failures.append("[5b] a withheld change surfaces no redline and no copy of its text")
 
 
 # ---------------------------------------------------------------------------
