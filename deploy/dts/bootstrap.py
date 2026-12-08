@@ -443,9 +443,21 @@ def rebuild_playbook_catalog_118() -> None:
     here and never from a request). Idempotent and cheap on every
     `docker compose up`; it also repairs any drift.
     """
-    result = playbook_versions.rebuild_playbook_catalog(
-        _ddb_resource(), playbook_registry.list_playbook_ids()
-    )
+    try:
+        result = playbook_versions.rebuild_playbook_catalog(
+            _ddb_resource(), playbook_registry.list_playbook_ids()
+        )
+    except Exception as exc:
+        # NON-FATAL: the backend waits on this bootstrap completing, and the
+        # catalog record is a read-optimisation, not a precondition for serving.
+        # Without it the review dial lists only registry playbooks until a rebuild
+        # succeeds, which `read_catalog_record` also logs as a warning.
+        print(
+            "  ERROR: playbook catalog record NOT rebuilt "
+            f"({type(exc).__name__}: {exc}); continuing. DB-created playbooks will "
+            "not be listed until `python3 scripts/rebuild_playbook_catalog.py` succeeds."
+        )
+        return
     print(f"  playbook catalog record rebuilt ({result['playbooks']} playbook(s))")
 
 

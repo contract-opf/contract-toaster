@@ -180,7 +180,12 @@ class FakePlaybooksTable:
         self.items[Item["playbook_id"]] = dict(Item)
 
     def update_item(
-        self, Key, UpdateExpression, ExpressionAttributeNames=None, ExpressionAttributeValues=None
+        self,
+        Key,
+        UpdateExpression,
+        ExpressionAttributeNames=None,
+        ExpressionAttributeValues=None,
+        ConditionExpression=None,  # noqa: ARG002 - the catalog guard; this fake is single-threaded
     ):
         """`playbook_versions.rename_playbook` / `remove_playbook` set the
         catalog override attributes (`display_name`, `removed`) on this row,

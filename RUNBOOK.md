@@ -354,17 +354,23 @@ To return to an earlier version, use **Roll back** on it (offered only on a
 `retired` version, i.e. one that was active before). See the next section for
 what that does and does not do.
 
-**Seeding the playbook catalog record (once per existing deployment, issue
-#118).** `GET /api/playbooks` reads one maintained record in the `playbooks`
-table instead of scanning `playbook_versions`. Upload, activate, rollback, the
-notes edit, rename and remove keep it current, but a deployment that already
-held playbooks has none until it is rebuilt: its DB-created playbooks are
-missing from the review dial and the registry's own show as "coming soon". The
-Docker Compose bootstrap rebuilds it on every start. On AWS run
-`python3 scripts/rebuild_playbook_catalog.py` once after the deploy, with
-`PLAYBOOKS_TABLE` and `PLAYBOOK_VERSIONS_TABLE` set (and credentials for the
-environment); it is safe to re-run, and it is also the repair if a refresh
-failure was logged (`CATALOG: could not refresh the catalog entry`).
+**Seeding the playbook catalog record (issue #118).** `GET /api/playbooks`
+reads one maintained record in the `playbooks` table instead of scanning
+`playbook_versions`. Upload, activate, rollback, the notes edit, rename and
+remove keep it current, but two things leave it stale. A deployment that
+already held playbooks has no record until it is rebuilt: its DB-created
+playbooks are missing from the review dial and the registry's own show as
+"coming soon". And a playbook's "active" status depends on the image's
+registry and playbook files, so **an image promotion can change it with no
+write to refresh it**. The Docker Compose bootstrap rebuilds the record on
+every start (a failure there is logged as an error and does not stop the
+stack). On AWS run `python3 scripts/rebuild_playbook_catalog.py` **after every
+image promotion**, with `PLAYBOOKS_TABLE` and `PLAYBOOK_VERSIONS_TABLE` set
+(and credentials for the environment); it is safe to re-run, and it is also
+the repair if a refresh failure was logged (`CATALOG: could not refresh the
+catalog entry`). A request that finds no record at all does not rebuild it
+(the rebuild is a scan); it logs a warning, `CATALOG: no playbook catalog
+record exists`, so alert on that line after a promotion.
 
 ### Rolling back a bad playbook or prompt
 

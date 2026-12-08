@@ -2313,6 +2313,8 @@ def _v1_row_matches_registry_bytes(
 def _read_active_release_bundle_hash(
     playbook_id: str,
     dynamodb_resource: Any,
+    *,
+    strict: bool = False,
 ) -> str | None:
     """Read `playbooks.active_release_bundle_hash` for `playbook_id`, then
     validate the artifact that hash is supposed to identify (issue #266:
@@ -2414,9 +2416,18 @@ def _read_active_release_bundle_hash(
     `verify_submission_time_bundle` (execution time) quarantines -- both
     now inherit the same fail-closed validation for free, since both read
     through this single function.
+
+    `strict=True` is for a caller that STORES the answer (the playbook catalog
+    record, issue #118): every DynamoDB read is strongly consistent, and a
+    failure to read the version row (anything but "table not provisioned")
+    RAISES instead of collapsing into the None a refusal produces, so a
+    throttle is never recorded as "no active bundle".
     """
     table = dynamodb_resource.Table(os.environ["PLAYBOOKS_TABLE"])
-    resp = table.get_item(Key={"playbook_id": playbook_id})
+    if strict:
+        resp = table.get_item(Key={"playbook_id": playbook_id}, ConsistentRead=True)
+    else:
+        resp = table.get_item(Key={"playbook_id": playbook_id})
     item = resp.get("Item")
     if not item:
         return None
@@ -2446,7 +2457,7 @@ def _read_active_release_bundle_hash(
 
         try:
             active_version = playbook_versions.get_active_version_record(
-                playbook_id, dynamodb_resource
+                playbook_id, dynamodb_resource, consistent=strict
             )
         except ClientError as exc:
             # Only "the table is not provisioned" means "this layer is not in
@@ -2457,6 +2468,8 @@ def _read_active_release_bundle_hash(
             # bundle" signal every other refusal uses, rather than resolve the
             # hash a divergent v1 row would have been refused for (QA item 13).
             if not _is_table_not_found(exc):
+                if strict:
+                    raise
                 logger.warning(
                     "active playbook version row unreadable for %s (%s); "
                     "refusing to resolve a bundle hash it cannot verify",

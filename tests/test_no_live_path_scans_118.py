@@ -254,19 +254,41 @@ class NoUnreviewedScanTests(unittest.TestCase):
                 continue
             for path in sorted((REPO_ROOT / "backend" / "src").rglob("*.py")):
                 relpath = path.relative_to(REPO_ROOT).as_posix()
-                text = path.read_text(encoding="utf-8")
-                tree = ast.parse(text)
-                for node in ast.walk(tree):
-                    name = (
-                        node.attr
-                        if isinstance(node, ast.Attribute)
-                        else node.id
-                        if isinstance(node, ast.Name)
-                        else None
-                    )
-                    if name != func:
-                        continue
-                    self.fail(f"{relpath}:{node.lineno} references maintenance scan {func}()")
+                self.assertFalse(
+                    mentions_name(path.read_text(encoding="utf-8"), func),
+                    f"{relpath}: references maintenance scan {func}()",
+                )
+
+
+def mentions_name(source: str, func: str) -> bool:
+    """True if `source` refers to `func` as a name, attribute, or import
+    (`from m import func`, with or without `as x`)."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute) and node.attr == func:
+            return True
+        if isinstance(node, ast.Name) and node.id == func:
+            return True
+        if isinstance(node, ast.alias) and node.name == func:
+            return True
+    return False
+
+
+class MentionDetectorHonestyTests(unittest.TestCase):
+    """WATCHED RED: every way of reaching a maintenance function is caught."""
+
+    def test_flags_each_spelling(self) -> None:
+        for src in (
+            "x = pv.rebuild_playbook_catalog(d)\n",
+            "from src.pv import rebuild_playbook_catalog\n",
+            "from src.pv import rebuild_playbook_catalog as go\n",
+            "def f():\n    return rebuild_playbook_catalog(d)\n",
+        ):
+            self.assertTrue(mentions_name(src, "rebuild_playbook_catalog"), src)
+
+    def test_passes_unrelated_code(self) -> None:
+        self.assertFalse(
+            mentions_name("from src.pv import refresh_catalog_entry\n", "rebuild_playbook_catalog")
+        )
 
 
 class ComparisonHonestyTests(unittest.TestCase):

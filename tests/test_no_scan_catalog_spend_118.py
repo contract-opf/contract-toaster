@@ -30,6 +30,7 @@ Run standalone: `python3 tests/test_no_scan_catalog_spend_118.py`.
 Exit codes: 0 = all tests pass, 1 = one or more tests failed.
 """
 
+import importlib.util
 import json
 import os
 import sys
@@ -75,12 +76,20 @@ NOW = 1_800_000_000.0  # a fixed instant: 2027-01-15 08:00 UTC
 
 
 class SpyTable:
-    """Delegates to a real moto table and records every operation name."""
+    """Delegates to a real moto table and records every operation name (and
+    its keyword arguments, in `kwargs_log`)."""
 
-    def __init__(self, real: Any, calls: list[tuple[str, str]], name: str) -> None:
+    def __init__(
+        self,
+        real: Any,
+        calls: list[tuple[str, str]],
+        name: str,
+        kwargs_log: list[tuple[str, dict[str, Any]]] | None = None,
+    ) -> None:
         self._real = real
         self._calls = calls
         self._name = name
+        self._kwargs_log = kwargs_log if kwargs_log is not None else []
 
     def __getattr__(self, attr: str) -> Any:
         target = getattr(self._real, attr)
@@ -88,6 +97,7 @@ class SpyTable:
 
             def wrapper(*args: Any, **kwargs: Any) -> Any:
                 self._calls.append((self._name, attr))
+                self._kwargs_log.append((attr, dict(kwargs)))
                 return target(*args, **kwargs)
 
             return wrapper
@@ -100,10 +110,11 @@ class SpyResource:
     def __init__(self, real: Any) -> None:
         self._real = real
         self.calls: list[tuple[str, str]] = []
+        self.kwargs_log: list[tuple[str, dict[str, Any]]] = []
         self.batch_get_calls: list[dict[str, Any]] = []
 
     def Table(self, name: str) -> SpyTable:  # noqa: N802 - boto3 API name
-        return SpyTable(self._real.Table(name), self.calls, name)
+        return SpyTable(self._real.Table(name), self.calls, name, self.kwargs_log)
 
     def batch_get_item(self, **kwargs: Any) -> Any:
         self.calls.append(("<resource>", "batch_get_item"))
@@ -420,6 +431,173 @@ class CatalogReadPathTests(CatalogTestBase):
         self.assertEqual(list(self.catalog()), ["reg-one"])
         with patch.dict(os.environ, {"PLAYBOOKS_TABLE": ""}):
             self.assertEqual(playbook_versions.read_catalog_record(self.ddb), {})
+
+
+class CatalogBoundedAndSafeTests(CatalogTestBase):
+    def _catalog_item(self) -> dict[str, Any]:
+        return self.ddb.Table(os.environ["PLAYBOOKS_TABLE"]).get_item(
+            Key={"playbook_id": playbook_versions.CATALOG_RECORD_ID}, ConsistentRead=True
+        )["Item"]
+
+    def _item_bytes(self, item: dict[str, Any]) -> int:
+        return len(json.dumps(item, default=str).encode("utf-8"))
+
+    def test_a_note_at_the_cap_is_shown_in_full_but_stored_as_a_preview(self) -> None:
+        note = "n" * playbook_versions.MAX_NOTES_CHARS
+        self.upload("alpha", "1.0.0")
+        self.approve_and_activate("alpha", "1.0.0")
+        playbook_versions.update_playbook_version_notes("alpha", "1.0.0", note, "admin", self.ddb)
+        self.assertEqual(self.catalog()["alpha"]["notes"], note)  # response unchanged
+        entry = self._catalog_item()["pb#alpha"]
+        self.assertEqual(len(entry["notes"]), playbook_versions.CATALOG_NOTES_PREVIEW_CHARS)
+        self.assertTrue(entry["notes_truncated"])
+        self.assertLess(self._item_bytes(self._catalog_item()), 2000)
+
+    def test_a_short_note_is_stored_whole_and_costs_no_extra_read(self) -> None:
+        self.upload("alpha", "1.0.0")
+        self.approve_and_activate("alpha", "1.0.0")
+        playbook_versions.update_playbook_version_notes(
+            "alpha", "1.0.0", "short", "admin", self.ddb
+        )
+        spy = SpyResource(self.ddb)
+        self.assertEqual(self.catalog(spy)["alpha"]["notes"], "short")
+        self.assertEqual(len(spy.calls), 1)
+
+    def test_a_pre_cap_huge_note_cannot_break_the_rebuild_or_the_catalog(self) -> None:
+        """A note written before the cap existed (here 350 KB, straight into
+        the row) must not make the one catalog item exceed DynamoDB's 400 KB
+        limit: the rebuild still succeeds and the list still shows the note."""
+        huge = "h" * 350_000
+        for pid in ("alpha", "beta", "gamma"):
+            self.upload(pid, "1.0.0")
+            self.approve_and_activate(pid, "1.0.0")
+            self.ddb.Table(os.environ["PLAYBOOK_VERSIONS_TABLE"]).update_item(
+                Key={"playbook_id": pid, "version": "1.0.0"},
+                UpdateExpression="SET notes = :n",
+                ExpressionAttributeValues={":n": huge},
+            )
+        result = playbook_versions.rebuild_playbook_catalog(self.ddb, ["reg-one"])
+        self.assertEqual(result["playbooks"], 3)  # reg-one is untouched: no entry
+        self.assertLess(self._item_bytes(self._catalog_item()), 5000)
+        self.assertEqual(self.catalog()["beta"]["notes"], huge)
+
+    def test_the_function_refuses_a_note_over_the_cap(self) -> None:
+        self.upload("alpha", "1.0.0")
+        with self.assertRaises(playbook_versions.PlaybookVersionNotesTooLongError):
+            playbook_versions.update_playbook_version_notes(
+                "alpha", "1.0.0", "x" * (playbook_versions.MAX_NOTES_CHARS + 1), "admin", self.ddb
+            )
+
+    def test_every_read_in_the_refresh_is_strongly_consistent(self) -> None:
+        self.upload("alpha", "1.0.0")
+        self.approve_and_activate("alpha", "1.0.0")
+        spy = SpyResource(self.ddb)
+        playbook_versions.refresh_catalog_entry("alpha", spy)
+        reads = [(op, kw) for op, kw in spy.kwargs_log if op in ("get_item", "query")]
+        self.assertGreaterEqual(len(reads), 3)  # playbooks row, versions query, resolver reads
+        for op, kw in reads:
+            self.assertIs(kw.get("ConsistentRead"), True, f"{op} {kw} is eventually consistent")
+
+    def test_a_throttled_read_leaves_the_previous_entry_and_logs(self) -> None:
+        from botocore.exceptions import ClientError
+
+        self.upload("alpha", "1.0.0")
+        self.approve_and_activate("alpha", "1.0.0")
+        self.assertEqual(self.catalog()["alpha"]["status"], "active")
+        before = self._catalog_item()["pb#alpha"]
+        throttle = ClientError(
+            {"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "x"}}, "Query"
+        )
+        with (
+            patch.object(playbook_versions, "get_active_version_record", side_effect=throttle),
+            self.assertLogs(playbook_versions.logger, level="ERROR") as logs,
+        ):
+            playbook_versions.refresh_catalog_entry("alpha", self.ddb)
+        self.assertIn("CATALOG: could not refresh", logs.output[0])
+        self.assertEqual(self._catalog_item()["pb#alpha"], before)  # not rewritten as inactive
+        self.assertEqual(self.catalog()["alpha"]["status"], "active")
+
+    def test_the_serving_path_still_refuses_quietly_on_the_same_throttle(self) -> None:
+        """`strict` is only for the refresh: the resolver every review goes
+        through keeps its fail-closed None."""
+        from botocore.exceptions import ClientError
+
+        self.upload("alpha", "1.0.0")
+        self.approve_and_activate("alpha", "1.0.0")
+        throttle = ClientError(
+            {"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "x"}}, "Query"
+        )
+        with patch.object(playbook_versions, "get_active_version_record", side_effect=throttle):
+            self.assertIsNone(reviews._read_active_release_bundle_hash("alpha", self.ddb))
+            with self.assertRaises(ClientError):
+                reviews._read_active_release_bundle_hash("alpha", self.ddb, strict=True)
+
+    def _store_entry(self, entry: dict[str, Any]) -> None:
+        self.ddb.Table(os.environ["PLAYBOOKS_TABLE"]).update_item(
+            Key={"playbook_id": playbook_versions.CATALOG_RECORD_ID},
+            UpdateExpression="SET #e = :v",
+            ExpressionAttributeNames={"#e": "pb#alpha"},
+            ExpressionAttributeValues={":v": entry},
+        )
+
+    def test_an_older_computation_cannot_overwrite_a_newer_entry(self) -> None:
+        self.upload("alpha", "1.0.0")
+        entry = dict(self._catalog_item()["pb#alpha"])
+        entry["notes"] = "from the future"
+        entry["refreshed_at"] = time.time_ns() + 10**12  # a newer computation's stamp
+        self._store_entry(entry)
+        playbook_versions.refresh_catalog_entry("alpha", self.ddb)  # older: loses silently
+        self.assertEqual(self._catalog_item()["pb#alpha"]["notes"], "from the future")
+        # and an older stored entry is overwritten by a newer computation
+        entry["refreshed_at"] = 1
+        self._store_entry(entry)
+        playbook_versions.refresh_catalog_entry("alpha", self.ddb)
+        self.assertEqual(self._catalog_item()["pb#alpha"]["notes"], "")
+
+    def test_a_missing_record_warns_and_does_not_rebuild(self) -> None:
+        self.upload("alpha", "1.0.0")
+        self.ddb.Table(os.environ["PLAYBOOKS_TABLE"]).delete_item(
+            Key={"playbook_id": playbook_versions.CATALOG_RECORD_ID}
+        )
+        spy = SpyResource(self.ddb)
+        with self.assertLogs(playbook_versions.logger, level="WARNING") as logs:
+            cat = self.catalog(spy)
+        self.assertIn("CATALOG: no playbook catalog record exists", logs.output[0])
+        self.assertEqual(list(cat), ["reg-one"])
+        self.assertEqual(spy.ops("scan", "put_item"), [])  # no rebuild on a read miss
+
+
+_BOOTSTRAP_SPEC = importlib.util.spec_from_file_location(
+    "dts_bootstrap_118", REPO_ROOT / "deploy" / "dts" / "bootstrap.py"
+)
+dts_bootstrap = importlib.util.module_from_spec(_BOOTSTRAP_SPEC)  # type: ignore[arg-type]
+_BOOTSTRAP_SPEC.loader.exec_module(dts_bootstrap)  # type: ignore[union-attr]
+
+
+class BootstrapCatalogRebuildIsNonFatalTests(CatalogTestBase):
+    def test_a_failing_rebuild_is_reported_and_the_bootstrap_carries_on(self) -> None:
+        boom = RuntimeError("ValidationException: Item size has exceeded the maximum")
+        with (
+            patch.object(dts_bootstrap, "_ddb_resource", return_value=self.ddb),
+            patch.object(
+                dts_bootstrap.playbook_versions, "rebuild_playbook_catalog", side_effect=boom
+            ),
+            patch("builtins.print") as printed,
+        ):
+            dts_bootstrap.rebuild_playbook_catalog_118()  # must not raise
+        said = " ".join(str(c.args[0]) for c in printed.call_args_list)
+        self.assertIn("ERROR: playbook catalog record NOT rebuilt", said)
+        self.assertIn("scripts/rebuild_playbook_catalog.py", said)
+
+    def test_a_working_rebuild_still_reports_success(self) -> None:
+        self.upload("alpha", "1.0.0")
+        with (
+            patch.object(dts_bootstrap, "_ddb_resource", return_value=self.ddb),
+            patch("builtins.print") as printed,
+        ):
+            dts_bootstrap.rebuild_playbook_catalog_118()
+        said = " ".join(str(c.args[0]) for c in printed.call_args_list)
+        self.assertIn("playbook catalog record rebuilt", said)
 
 
 # ---------------------------------------------------------------------------

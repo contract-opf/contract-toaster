@@ -1463,6 +1463,7 @@ def _catalog_playbook_entries(
             "removed": False,
             "active": bool(entry.get("active")),
             "notes": entry.get("notes") or "",
+            "notes_truncated": bool(entry.get("notes_truncated")),
         }
         rows.append((playbook_id, raw, overrides))
     return rows
@@ -1512,7 +1513,13 @@ def _load_playbook_catalog(
                 "playbook_id": playbook_id,
                 "display_name": display_name,
                 "status": "active" if overrides["active"] else "coming_soon",
-                "notes": overrides["notes"],
+                # The record keeps only a preview of a long note; the full
+                # text is one Query for that playbook alone.
+                "notes": (
+                    playbook_versions.get_active_version_notes(playbook_id, dynamodb_resource)
+                    if overrides["notes_truncated"]
+                    else overrides["notes"]
+                ),
             }
         )
     return catalog

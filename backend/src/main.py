@@ -462,6 +462,7 @@ from src.playbook_versions import (
     PlaybookVersionNotFoundError,
     PlaybookVersionRollbackError,
     activate_release_bundle,
+    MAX_NOTES_CHARS as MAX_PLAYBOOK_NOTES_CHARS,
     get_playbook_version_record,
     list_playbook_version_trail,
     record_legal_approval,
@@ -2407,6 +2408,11 @@ async def patch_admin_playbook_version_notes(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Body must include a string 'notes' field.",
+        )
+    if len(notes) > MAX_PLAYBOOK_NOTES_CHARS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"'notes' is limited to {MAX_PLAYBOOK_NOTES_CHARS} characters.",
         )
     actor_identity = caller_row.get("cognito_sub", "")
     try:
