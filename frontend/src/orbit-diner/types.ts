@@ -79,6 +79,15 @@ export interface Preflight {
   readsLike?: string;
   /** The mismatch sentence, naming the type AND the selected playbook. */
   mismatchNote?: string;
+  /**
+   * "Marcus Hall LLC (the Educational Institution). This is a guess. ..." —
+   * who the review is against and in what role, composed by the panel
+   * (issues #48 / #176). Present whenever the classification was ok: when no
+   * party was identified it says so rather than staying silent.
+   */
+  reviewingAs?: string;
+  /** True when the reading is a guess or nothing was identified. */
+  reviewingAsIsGuess?: boolean;
 }
 export interface Cost {
   kind: "unavailable" | "estimated" | "held" | "settled";

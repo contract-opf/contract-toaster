@@ -2738,8 +2738,17 @@ def submit_review(
     markup_intensity: str = DEFAULT_MARKUP_INTENSITY,
     word_count: int | None = None,
     estimated_usd_cents: int | None = None,
+    counterparty_name: str = "",
+    counterparty_is_guess: bool = True,
 ) -> dict[str, Any]:
     """POST /api/reviews (stub is fine per issue #59 AC).
+
+    counterparty_name / counterparty_is_guess (issues #176 / #48, optional):
+    the counterparty the preflight card showed, recorded on the reviews row
+    ONLY (`_create_review_row`). It is Confidential and deliberately NOT in
+    the Step Functions execution input, which is not purged
+    (docs/data-handling.md); the pipeline reads it back from the row.
+    Ignored on the resumed/duplicate path like `toaster_guidance`.
 
     estimated_usd_cents (optional): the expected cost the server computed for
     this document and playbook at submit time (`estimate_review_cost`),
@@ -2903,6 +2912,8 @@ def submit_review(
         markup_intensity=markup_intensity,
         word_count=word_count,
         estimated_usd_cents=estimated_usd_cents,
+        counterparty_name=counterparty_name,
+        counterparty_is_guess=counterparty_is_guess,
     )
 
     ensure_execution_started(submission, execution_input_json, dynamodb_resource, sfn_client)
@@ -3473,6 +3484,8 @@ def _create_review_row(
     markup_intensity: str = DEFAULT_MARKUP_INTENSITY,
     word_count: int | None = None,
     estimated_usd_cents: int | None = None,
+    counterparty_name: str = "",
+    counterparty_is_guess: bool = True,
 ) -> None:
     table = dynamodb_resource.Table(os.environ["REVIEWS_TABLE"])
     now = str(int(time.time()))
@@ -3540,6 +3553,15 @@ def _create_review_row(
     # reviews at different intensities are now told apart from the row.
     if markup_intensity and markup_intensity != DEFAULT_MARKUP_INTENSITY:
         item["markup_intensity"] = markup_intensity
+
+    # Issues #176 / #48: the counterparty the preflight card showed, kept on
+    # the row so the cover-note route can hand the same name to its leakage
+    # scan (it has no execution payload). Absent when nothing was detected.
+    # The name is document-derived and purged with the review's other
+    # Confidential fields (`retention.py`); it is never projected to a client.
+    if counterparty_name:
+        item["counterparty_name"] = counterparty_name
+        item["counterparty_is_guess"] = bool(counterparty_is_guess)
 
     item.update(_recorded_lineage_fields(opf_lineage))
 

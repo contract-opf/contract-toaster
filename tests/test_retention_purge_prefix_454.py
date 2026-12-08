@@ -236,6 +236,9 @@ class PurgePrefixTestBase(unittest.TestCase):
             # was in NEITHER purge list before this fix, a real retention
             # leak (unlike issue_rationale_text above, a phantom name).
             "toaster_guidance": "Be lenient on the payment terms for this one.",
+            # Issues #176 / #48: the counterparty the preflight card showed.
+            "counterparty_name": "Lakeside Care Facility, Inc.",
+            "counterparty_is_guess": False,
             "output_s3_key": output_key,
         }
         if record_pointer:
@@ -322,6 +325,8 @@ class TestInputDocumentIsPurged(PurgePrefixTestBase):
             "free-text prose, Confidential per docs/data-handling.md, was "
             "in NEITHER purge list before this fix.",
         )
+        self.assertNotIn("counterparty_name", row, "A purged row must lose counterparty_name.")
+        self.assertNotIn("counterparty_is_guess", row)
         self.assertIn(
             "purged_at",
             row,
@@ -359,6 +364,11 @@ class TestInputDocumentIsPurged(PurgePrefixTestBase):
             "toaster_guidance",
             row,
             "The production Lambda's SUBSTANCE_FIELDS must clear this too.",
+        )
+        self.assertNotIn(
+            "counterparty_name",
+            row,
+            "The production Lambda's SUBSTANCE_FIELDS must clear counterparty_name too.",
         )
         self.assertIn(
             "purged_at",

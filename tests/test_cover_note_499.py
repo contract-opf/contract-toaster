@@ -1005,6 +1005,80 @@ class TestLeakageCorpusIsNarrowedByTheDeliveredTexts(CoverNoteRouteTestBase):
         self.assertEqual(resp.status_code, 502)
 
 
+class TestCoverNoteThreadsTheDetectedCounterparty(CoverNoteRouteTestBase):
+    """Issues #176 / #48: the counterparty the review's preflight showed,
+    recorded on the row at submission, is the cover note's current-counterparty
+    name. It exempts only what the scanned texts carry, and a CONFIDENT
+    detection narrows the role-blind stand-in to that one party; a guess, or
+    no name, leaves the stand-in as it was."""
+
+    _CURRENT = "Beta Industries"
+    _OTHER = "Delta Ventures"
+
+    def setUp(self) -> None:
+        super().setUp()
+        planted_corpus = leakage_scan.ConfidentialCorpus(
+            counterparty_names=["beta industries", "delta ventures"],
+        )
+        self.app.dependency_overrides[review_routes.get_cover_note_leakage_corpus_resolver] = (
+            lambda: lambda playbook_id: planted_corpus
+        )
+
+    def _issues(self, **fields: Any) -> list[dict[str, Any]]:
+        return [{**KNOWN_ISSUES[0], **fields}]
+
+    def _seed(self, review_id: str, owner: str, **row: Any) -> None:
+        self._seed_done_review(
+            review_id,
+            owner,
+            issues=self._issues(
+                counterparty_change_summary=(
+                    f"{self._CURRENT} removed the liability cap. "
+                    f"Its affiliate {self._OTHER} is named in the recitals."
+                )
+            ),
+        )
+        self._reviews_table().items[review_id].update(row)
+        self._set_cover_note_client(
+            FakeCoverNoteModelClient(
+                [f"Attached is our markup. As {self._OTHER} agreed, we restored the cap."]
+            )
+        )
+
+    def test_without_a_detection_the_role_blind_stand_in_applies(self):
+        self._seed("review-176-none", "owner-176-none")
+        self.assertEqual(self._butter("owner-176-none", "review-176-none").status_code, 200)
+
+    def test_a_guess_does_not_narrow(self):
+        self._seed(
+            "review-176-guess",
+            "owner-176-guess",
+            counterparty_name=self._CURRENT,
+            counterparty_is_guess=True,
+        )
+        self.assertEqual(self._butter("owner-176-guess", "review-176-guess").status_code, 200)
+
+    def test_a_confident_detection_narrows_to_the_one_party(self):
+        self._seed(
+            "review-176-sure",
+            "owner-176-sure",
+            counterparty_name=self._CURRENT,
+            counterparty_is_guess=False,
+        )
+        resp = self._butter("owner-176-sure", "review-176-sure")
+        self.assertEqual(resp.status_code, 502)
+        self.assertNotIn(self._OTHER, resp.text)
+
+    def test_a_detected_name_the_texts_do_not_carry_exempts_nothing(self):
+        self._seed(
+            "review-176-forged",
+            "owner-176-forged",
+            counterparty_name="Gamma Unrelated Corp",
+            counterparty_is_guess=False,
+        )
+        self.assertEqual(self._butter("owner-176-forged", "review-176-forged").status_code, 200)
+
+
 # -- (5) no send capability anywhere in this response shape ------------------
 
 
