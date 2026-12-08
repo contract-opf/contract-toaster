@@ -1753,7 +1753,7 @@ export function OrbitDiner({
                   ariaLabel={`App sounds ${m.muted ? "muted" : "on"}. Toggle appliance sounds.`}
                 >
                   <span>
-                    App sounds
+                    App sounds{" "}
                     <span className="od-key-state">
                       {m.muted ? "Muted" : "On"}
                     </span>
@@ -1765,10 +1765,10 @@ export function OrbitDiner({
                     selected={m.notification === "granted"}
                     testId="notify-toggle"
                     title="A browser notification when the review finishes while this tab is hidden. Separate from appliance sounds; muted alerts are silent."
-                    ariaLabel={`Browser completion alerts ${m.notification === "granted" ? "on" : m.notification === "denied" ? "blocked" : "off"}. Notify when this tab is hidden.`}
+                    ariaLabel={`Browser alerts ${m.notification === "granted" ? "on" : m.notification === "denied" ? "blocked" : "off"}. Notify when a review finishes while this tab is hidden.`}
                   >
                     <span>
-                      Browser alerts
+                      Browser alerts{" "}
                       <span className="od-key-state">
                         {m.notification === "granted"
                           ? "On"

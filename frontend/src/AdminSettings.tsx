@@ -1366,6 +1366,7 @@ export default function AdminSettings({
                   </div>
                   <textarea
                     data-testid="admin-settings-roster-text"
+                    aria-label="One legal entity name per line"
                     rows={6}
                     value={rosterDraft}
                     onChange={(event) => {

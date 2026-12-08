@@ -394,7 +394,11 @@ describe('issue #723 — the console animates nothing that costs layout', () => 
       }
     }
     properties.delete('offset');
-    expect([...properties].sort()).toEqual(['filter', 'opacity', 'transform']);
+    // `filter` is allowed by the contract but no event uses it any more: the
+    // pad-focus brightness filter was replaced by an opacity pulse (issue #79,
+    // the animated filtered area measured ~480,000 CSS px against a 100,000
+    // budget). Anything outside this set is still a failure.
+    expect([...properties].sort()).toEqual(['opacity', 'transform']);
     controller.dispose();
   });
 

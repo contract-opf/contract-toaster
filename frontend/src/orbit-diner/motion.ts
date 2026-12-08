@@ -64,9 +64,15 @@ export function createMotion(root: HTMLElement): MotionController {
     frames: Keyframe[],
     duration: number,
     easing = easings.out,
+    pseudoElement?: string,
   ) => {
     if (!element || !allowed()) return;
-    const a = animateElement(element, frames, { duration, easing, fill: "none" });
+    const a = animateElement(element, frames, {
+      duration,
+      easing,
+      fill: "none",
+      ...(pseudoElement ? { pseudoElement } : {}),
+    });
     if (!a) return;
     running.add(a);
     a.finished.catch(() => {}).finally(() => running.delete(a));
@@ -116,14 +122,16 @@ export function createMotion(root: HTMLElement): MotionController {
         sliceSnapshot = undefined;
         break;
       case "pad-focus":
+        // Issue #79 device matrix: animating `filter: brightness()` on the pad
+        // re-filtered the whole ~480,000 CSS px plate (budget: 100,000). The
+        // same ~2.5% lift is now an opacity pulse of a white `::after` sheet
+        // (orbit.css `.od-pad-shell::after`) — opacity only, no animated filter.
         animate(
           part("instructions-pad"),
-          [
-            { filter: "brightness(1)" },
-            { filter: "brightness(1.025)", offset: 0.4 },
-            { filter: "brightness(1)" },
-          ],
+          [{ opacity: 0 }, { opacity: 0.03, offset: 0.4 }, { opacity: 0 }],
           220,
+          easings.out,
+          "::after",
         );
         break;
       case "guidance-readback":
