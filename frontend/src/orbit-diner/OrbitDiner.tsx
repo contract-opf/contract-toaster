@@ -1929,6 +1929,23 @@ export function OrbitDiner({
                           {m.preflight.summary}
                         </p>
                       )}
+                      {/* Issues #48 / #176. Prominent on purpose, and the
+                          guess marking is part of the same sentence, not a
+                          quieter line under it. The text is document-derived
+                          and model-reported: a plain text node, nothing else. */}
+                      {m.preflight.reviewingAs && (
+                        <p
+                          className={
+                            m.preflight.reviewingAsIsGuess
+                              ? "od-reviewing-as od-warning"
+                              : "od-reviewing-as"
+                          }
+                          data-testid="review-preflight-reviewing-as"
+                        >
+                          <strong>Counterparty:</strong>{" "}
+                          {m.preflight.reviewingAs}
+                        </p>
+                      )}
                       {/* Issue #733. Three verdicts, three distinct things to
                           say — and the neutral type/side line is what an
                           "unclear" verdict is ENTITLED to say: the classifier

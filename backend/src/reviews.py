@@ -2313,6 +2313,8 @@ def _v1_row_matches_registry_bytes(
 def _read_active_release_bundle_hash(
     playbook_id: str,
     dynamodb_resource: Any,
+    *,
+    strict: bool = False,
 ) -> str | None:
     """Read `playbooks.active_release_bundle_hash` for `playbook_id`, then
     validate the artifact that hash is supposed to identify (issue #266:
@@ -2414,9 +2416,18 @@ def _read_active_release_bundle_hash(
     `verify_submission_time_bundle` (execution time) quarantines -- both
     now inherit the same fail-closed validation for free, since both read
     through this single function.
+
+    `strict=True` is for a caller that STORES the answer (the playbook catalog
+    record, issue #118): every DynamoDB read is strongly consistent, and a
+    failure to read the version row (anything but "table not provisioned")
+    RAISES instead of collapsing into the None a refusal produces, so a
+    throttle is never recorded as "no active bundle".
     """
     table = dynamodb_resource.Table(os.environ["PLAYBOOKS_TABLE"])
-    resp = table.get_item(Key={"playbook_id": playbook_id})
+    if strict:
+        resp = table.get_item(Key={"playbook_id": playbook_id}, ConsistentRead=True)
+    else:
+        resp = table.get_item(Key={"playbook_id": playbook_id})
     item = resp.get("Item")
     if not item:
         return None
@@ -2446,7 +2457,7 @@ def _read_active_release_bundle_hash(
 
         try:
             active_version = playbook_versions.get_active_version_record(
-                playbook_id, dynamodb_resource
+                playbook_id, dynamodb_resource, consistent=strict
             )
         except ClientError as exc:
             # Only "the table is not provisioned" means "this layer is not in
@@ -2457,6 +2468,8 @@ def _read_active_release_bundle_hash(
             # bundle" signal every other refusal uses, rather than resolve the
             # hash a divergent v1 row would have been refused for (QA item 13).
             if not _is_table_not_found(exc):
+                if strict:
+                    raise
                 logger.warning(
                     "active playbook version row unreadable for %s (%s); "
                     "refusing to resolve a bundle hash it cannot verify",
@@ -2738,8 +2751,17 @@ def submit_review(
     markup_intensity: str = DEFAULT_MARKUP_INTENSITY,
     word_count: int | None = None,
     estimated_usd_cents: int | None = None,
+    counterparty_name: str = "",
+    counterparty_is_guess: bool = True,
 ) -> dict[str, Any]:
     """POST /api/reviews (stub is fine per issue #59 AC).
+
+    counterparty_name / counterparty_is_guess (issues #176 / #48, optional):
+    the counterparty the preflight card showed, recorded on the reviews row
+    ONLY (`_create_review_row`). It is Confidential and deliberately NOT in
+    the Step Functions execution input, which is not purged
+    (docs/data-handling.md); the pipeline reads it back from the row.
+    Ignored on the resumed/duplicate path like `toaster_guidance`.
 
     estimated_usd_cents (optional): the expected cost the server computed for
     this document and playbook at submit time (`estimate_review_cost`),
@@ -2903,6 +2925,8 @@ def submit_review(
         markup_intensity=markup_intensity,
         word_count=word_count,
         estimated_usd_cents=estimated_usd_cents,
+        counterparty_name=counterparty_name,
+        counterparty_is_guess=counterparty_is_guess,
     )
 
     ensure_execution_started(submission, execution_input_json, dynamodb_resource, sfn_client)
@@ -3473,6 +3497,8 @@ def _create_review_row(
     markup_intensity: str = DEFAULT_MARKUP_INTENSITY,
     word_count: int | None = None,
     estimated_usd_cents: int | None = None,
+    counterparty_name: str = "",
+    counterparty_is_guess: bool = True,
 ) -> None:
     table = dynamodb_resource.Table(os.environ["REVIEWS_TABLE"])
     now = str(int(time.time()))
@@ -3540,6 +3566,15 @@ def _create_review_row(
     # reviews at different intensities are now told apart from the row.
     if markup_intensity and markup_intensity != DEFAULT_MARKUP_INTENSITY:
         item["markup_intensity"] = markup_intensity
+
+    # Issues #176 / #48: the counterparty the preflight card showed, kept on
+    # the row so the cover-note route can hand the same name to its leakage
+    # scan (it has no execution payload). Absent when nothing was detected.
+    # The name is document-derived and purged with the review's other
+    # Confidential fields (`retention.py`); it is never projected to a client.
+    if counterparty_name:
+        item["counterparty_name"] = counterparty_name
+        item["counterparty_is_guess"] = bool(counterparty_is_guess)
 
     item.update(_recorded_lineage_fields(opf_lineage))
 

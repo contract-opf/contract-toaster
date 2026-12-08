@@ -502,6 +502,60 @@ class PerChangeDrop(unittest.TestCase):
         self.assertNotIn(CONFIDENTIAL, notes[0]["text"])
 
 
+class SameCounterpartyNameEverywhere(unittest.TestCase):
+    """#243 (issues #176 / #48): the counterparty the preflight detected, when
+    the document carries it, is the #208 current-counterparty name. The early
+    check, the #238 withholding and the per-change drop must judge with the
+    SAME name the final gate does -- a `CarriedCounterpartyName`, which never
+    reaches the #208 deal-slug branch."""
+
+    def test_every_leakage_step_receives_the_gates_counterparty_name(self):
+        seen: dict[str, list[Any]] = {}
+
+        def spy(name: str, real: Any) -> Any:
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                seen.setdefault(name, []).append(kwargs.get("current_counterparty_name"))
+                return real(*args, **kwargs)
+
+            return wrapper
+
+        targets = (
+            "early_leak_findings",
+            "withhold_leaking_superseded_values",
+            "drop_leaking_changes",
+            "run_leakage_gate",
+        )
+        patches = [
+            patch.object(leakage_scan, name, spy(name, getattr(leakage_scan, name)))
+            for name in targets
+        ]
+        primary = _primary()
+        docx_text = off._document_text(off._docx(off.S03))
+        party = next(word for word in ("Placeholder", "Testville") if word in docx_text)
+        for active in patches:
+            active.start()
+        try:
+            client = _client(primary, critic_keeps(primary))
+            review_spine.run_review(
+                off._docx(off.S03),
+                off.BUNDLE,
+                client,
+                review_id="r-250-name",
+                detected_counterparty_name=party,
+                detected_counterparty_is_guess=False,
+            )
+        finally:
+            for active in patches:
+                active.stop()
+        self.assertEqual(set(seen), set(targets))
+        names = [value for values in seen.values() for value in values]
+        self.assertTrue(all(value == party for value in names), seen)
+        self.assertTrue(
+            all(isinstance(value, leakage_scan.CarriedCounterpartyName) for value in names),
+            seen,
+        )
+
+
 # ---------------------------------------------------------------------------
 # 5. The withheld text is in no stored result and no analysis artifact.
 # ---------------------------------------------------------------------------

@@ -823,6 +823,8 @@ def run_review(
     ledger_write: Optional[Callable[["_model_client.ModelInvocationRecord"], None]] = None,  # noqa: UP037, UP045
     corpus: Optional["leakage_scan.ConfidentialCorpus"] = None,  # noqa: UP037, UP045
     current_counterparty_name: Optional[str] = None,  # noqa: UP045
+    detected_counterparty_name: Optional[str] = None,  # noqa: UP045
+    detected_counterparty_is_guess: bool = True,
     toaster_guidance: str = "",
     instructions_text: str = "",
     entity_roster: Optional[Sequence[str]] = None,  # noqa: UP045
@@ -1221,13 +1223,32 @@ def run_review(
     # Issue #174: a past counterparty's name the corpus holds (read from a
     # precedent recital) is not blocked where the document under review
     # itself carries it -- on a repeat negotiation it is this counterparty's
-    # own name, and no production caller passes `current_counterparty_name`.
-    # A past counterparty the document names in some other role (an
+    # own name. A past counterparty the document names in some other role (an
     # affiliate, a recited prior agreement) is dropped too, so an external
     # field may then cite that party's past deal: a recorded fail-open
     # residual (`without_names_the_document_carries`, docs/threat-model.md).
-    # `corpus` is first read by the early check after stage 2, so narrowing
-    # it here covers every field any leakage check scans.
+    # `corpus` is first read by the early check after stage 2 (#250), so
+    # narrowing it here covers every field any leakage check scans.
+    #
+    # Issues #176 / #48: the counterparty the review's PREFLIGHT detected
+    # (`detected_counterparty_name`, shown to the reviewer on the preflight
+    # card and carried here through the submission) is the #208 current-
+    # counterparty name for both leakage-gated redline paths below -- but
+    # only when this document itself carries it, so the exemption is never
+    # wider than the stand-in above, and a name the document does not carry
+    # (a misread, a forged field) exempts nothing. A confident detection also
+    # narrows the stand-in to that one party; a guess never does.
+    document_texts = [
+        value
+        for paragraph in draft_paragraphs
+        if isinstance(paragraph, dict)
+        for value in (paragraph.get("heading"), paragraph.get("text"))
+    ]
+    carried_counterparty = leakage_scan.counterparty_carried_by(
+        detected_counterparty_name, document_texts
+    )
+    if not current_counterparty_name:
+        current_counterparty_name = carried_counterparty
     #
     # Issue #250 (owner decision 2026-12-07) widens the same narrowing from
     # names to precedent and past-deal wording: a past deal's or former
@@ -1235,15 +1256,14 @@ def run_review(
     # counterparty's own wording and counts as a leak on no check. A
     # confidential-posture text (posture prose, a Floor or manifest rule, a
     # why-changed note, our standard or a fallback) is never exempt
-    # (`without_wording_the_document_carries`).
+    # (`without_wording_the_document_carries`, which does the #174/#176 name
+    # narrowing first, unchanged).
     corpus = leakage_scan.without_wording_the_document_carries(
         corpus,
-        [
-            value
-            for paragraph in draft_paragraphs
-            if isinstance(paragraph, dict)
-            for value in (paragraph.get("heading"), paragraph.get("text"))
-        ],
+        document_texts,
+        confident_counterparty_name=(
+            None if detected_counterparty_is_guess else carried_counterparty
+        ),
     )
     # Issue #563: when stage 1 accepted one or more pending tracked changes
     # into the paragraph TEXT the model reads (`normalization_notes` present

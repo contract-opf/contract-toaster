@@ -388,6 +388,9 @@ const PREFLIGHT: PreflightResult = {
   match: 'likely',
   injectionScan: { ruleIds: ['ignore_previous'], findingCount: 2 },
   partyRecognised: true,
+  counterpartyParty: null,
+  counterpartyRole: null,
+  counterpartyIsGuess: true,
 };
 
 describe('preflight', () => {
@@ -402,6 +405,32 @@ describe('preflight', () => {
       classification: 'ok',
       match: 'likely',
     });
+  });
+
+  it('carries the "Counterparty" sentence and whether it is a guess (issues #48 / #176)', () => {
+    const named = { ...PREFLIGHT, counterpartyParty: 'Lakeside Care Facility, Inc.' };
+    const shown = toReviewModel(
+      baseState({
+        file: docx(),
+        preflight: { ...named, counterpartyIsGuess: false },
+        preflightReviewingAs: 'Lakeside Care Facility, Inc. (the Educational Institution).',
+      }),
+    ).preflight;
+    expect(shown?.reviewingAs).toBe('Lakeside Care Facility, Inc. (the Educational Institution).');
+    expect(shown?.reviewingAsIsGuess).toBe(false);
+
+    // A guess, and "nothing identified", both read as a guess.
+    for (const preflight of [named, { ...PREFLIGHT, counterpartyIsGuess: false }]) {
+      const model = toReviewModel(
+        baseState({ file: docx(), preflight, preflightReviewingAs: 'Something.' }),
+      ).preflight;
+      expect(model?.reviewingAsIsGuess).toBe(true);
+    }
+
+    // Absent stays absent: no sentence, no field.
+    expect(
+      toReviewModel(baseState({ file: docx(), preflight: PREFLIGHT })).preflight,
+    ).not.toHaveProperty('reviewingAs');
   });
 
   it('reports checking while the advisory request is still in flight', () => {

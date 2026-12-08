@@ -32,6 +32,14 @@ NOT_DYNAMODB are unrelated `.scan` methods (antivirus, leakage corpus). DEBT
 scans are unbounded live-path reads recorded so they are visible and cannot
 multiply; removing one is a production change that belongs in its own ticket,
 and the entry must then be deleted (the stale-entry check enforces that).
+MAINTENANCE scans are offline one-shot backfills (the playbook catalog
+rebuild): an unbounded scan that is allowed BECAUSE no request can reach it,
+which `test_maintenance_scans_are_unreachable_from_backend_src` enforces by
+failing if any other module under `backend/src` mentions the function.
+
+Issue #118's two live-path DEBT entries (the daily-spend scan and the
+playbook-catalog scan) are gone: the spend ledger reads `BatchGetItem` over
+the N requested days and the catalog is one `GetItem` of a maintained record.
 
 The detector and the comparison are watched red below: each runs over
 synthetic input and must flag every shape, then must pass clean input.
@@ -56,6 +64,7 @@ GATED_ROOTS = (REPO_ROOT / "backend" / "src", REPO_ROOT / "scripts")
 BOUNDED = "bounded"
 DEBT = "debt"
 NOT_DYNAMODB = "not-dynamodb"
+MAINTENANCE = "maintenance"
 
 PARTIQL_NAMES = frozenset({"execute_statement", "batch_execute_statement", "execute_transaction"})
 
@@ -95,19 +104,12 @@ SCAN_ALLOWLIST: dict[Key, Entry] = {
         "users table, paginated full scan (#107); reached by GET /api/users and "
         "PATCH /api/users/{sub}; no index, small per tenant, still unbounded in principle",
     ),
-    ("backend/src/admin_dashboard.py", "get_spend_ledger"): (
-        2,
-        DEBT,
-        "daily-spend table, paginated full scan of every day ever written to return "
-        "at most N days, on every AdminSettings mount; PK is spend_date so "
-        "BatchGetItem over N keys is the right shape (#118)",
-    ),
-    ("backend/src/playbook_versions.py", "list_all_version_playbook_ids"): (
+    ("backend/src/playbook_versions.py", "rebuild_playbook_catalog"): (
         1,
-        DEBT,
-        "playbook_versions, projected paginated scan per GET /api/playbooks catalog "
-        "load; cost grows with versions ever uploaded across all playbooks (#118, "
-        "needs an owner decision: memoise vs a maintained id list)",
+        MAINTENANCE,
+        "offline one-time backfill of the playbook catalog record (#118): one projected "
+        "paginated scan of playbook_versions, run from deploy/dts/bootstrap.py and "
+        "scripts/rebuild_playbook_catalog.py, unreachable from any request path",
     ),
 }
 
@@ -225,17 +227,68 @@ class NoUnreviewedScanTests(unittest.TestCase):
     def test_every_entry_has_a_real_reason_and_a_known_kind(self) -> None:
         for key, (count, kind, reason) in SCAN_ALLOWLIST.items():
             self.assertGreater(count, 0, key)
-            self.assertIn(kind, {BOUNDED, DEBT, NOT_DYNAMODB}, key)
+            self.assertIn(kind, {BOUNDED, DEBT, NOT_DYNAMODB, MAINTENANCE}, key)
             self.assertGreaterEqual(len(reason.split()), 5, f"{key}: reason too thin")
 
     def test_the_sites_named_by_the_issue_are_recorded(self) -> None:
         for key in (
             ("backend/src/users.py", "_scan_all_users"),
-            ("backend/src/admin_dashboard.py", "get_spend_ledger"),
-            ("backend/src/playbook_versions.py", "list_all_version_playbook_ids"),
             ("backend/src/admin_dashboard.py", "_pass_usage_by_review"),
         ):
             self.assertIn(key, SCAN_ALLOWLIST)
+
+    def test_the_two_118_live_path_scans_are_gone(self) -> None:
+        # Resolved by #118: BatchGetItem over the requested days, and one
+        # maintained catalog record. Neither may come back as an allowlist entry.
+        for key in (
+            ("backend/src/admin_dashboard.py", "get_spend_ledger"),
+            ("backend/src/playbook_versions.py", "list_all_version_playbook_ids"),
+        ):
+            self.assertNotIn(key, SCAN_ALLOWLIST)
+
+    def test_maintenance_scans_are_unreachable_from_backend_src(self) -> None:
+        # A MAINTENANCE scan is allowed because no request can reach it, so no
+        # module under backend/src may mention the function, whatever its file.
+        for (_rel, func), (_count, kind, _reason) in SCAN_ALLOWLIST.items():
+            if kind != MAINTENANCE:
+                continue
+            for path in sorted((REPO_ROOT / "backend" / "src").rglob("*.py")):
+                relpath = path.relative_to(REPO_ROOT).as_posix()
+                self.assertFalse(
+                    mentions_name(path.read_text(encoding="utf-8"), func),
+                    f"{relpath}: references maintenance scan {func}()",
+                )
+
+
+def mentions_name(source: str, func: str) -> bool:
+    """True if `source` refers to `func` as a name, attribute, or import
+    (`from m import func`, with or without `as x`)."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute) and node.attr == func:
+            return True
+        if isinstance(node, ast.Name) and node.id == func:
+            return True
+        if isinstance(node, ast.alias) and node.name == func:
+            return True
+    return False
+
+
+class MentionDetectorHonestyTests(unittest.TestCase):
+    """WATCHED RED: every way of reaching a maintenance function is caught."""
+
+    def test_flags_each_spelling(self) -> None:
+        for src in (
+            "x = pv.rebuild_playbook_catalog(d)\n",
+            "from src.pv import rebuild_playbook_catalog\n",
+            "from src.pv import rebuild_playbook_catalog as go\n",
+            "def f():\n    return rebuild_playbook_catalog(d)\n",
+        ):
+            self.assertTrue(mentions_name(src, "rebuild_playbook_catalog"), src)
+
+    def test_passes_unrelated_code(self) -> None:
+        self.assertFalse(
+            mentions_name("from src.pv import refresh_catalog_entry\n", "rebuild_playbook_catalog")
+        )
 
 
 class ComparisonHonestyTests(unittest.TestCase):

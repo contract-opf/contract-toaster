@@ -105,8 +105,14 @@ loop; `tests/test_reviews_no_scan.py` is the call-logging gate that keeps them s
 Across every other table, `tests/test_no_live_path_scans_118.py` is a source-level gate over
 `backend/src` and `scripts/` (not `infra/lambda`): any `.scan`, PartiQL `execute_statement` /
 `batch_execute_statement` / `execute_transaction`, or scan paginator fails unless it is in that
-file's allowlist with a reason, bounded entries must keep a `Limit=`, and the three known
-unbounded scans (`users`, daily spend, playbook versions) are recorded there as debt.
+file's allowlist with a reason, bounded entries must keep a `Limit=`, and the one remaining
+unbounded live-path scan (`users`, #107) is recorded there as debt. Issue #118 retired the other
+two. `GET /api/admin/spend?days=N` builds the N `spend_date` keys and reads them with
+`BatchGetItem` (batches of at most 100, `UnprocessedKeys` retried a bounded number of times,
+then a 503 rather than a short ledger). `GET /api/playbooks` reads ONE `GetItem` of the catalog
+record that upload, activate, rollback, the notes edit, rename and remove each refresh. The
+only scan of `playbook_versions` left is `rebuild_playbook_catalog`, the offline backfill, which
+the gate records as maintenance and fails if any module under `backend/src` calls it.
 
 `playbook_request_changes` filters on `decision`, which no index covers, so it reads the
 newest `AUDIT_QUERY_MAX_LIMIT` reviews under the version — the same cap the catalogue index

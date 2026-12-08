@@ -172,6 +172,13 @@ export interface ReviewProjectionState {
   preflightReadsLike?: string;
   /** The preflight mismatch sentence, naming type and selected playbook. */
   preflightMismatchNote?: string;
+  /**
+   * "Counterparty" — the counterparty and role the preflight read, with the
+   * guess marking and the override pointer already in the sentence (issues
+   * #48 / #176). Composed in `ReviewSubmission`; carries no document text
+   * the panel could re-derive.
+   */
+  preflightReviewingAs?: string;
   /** The composed completion-handoff announcement (issues #448/#492). */
   readyAnnouncement?: string;
   /**
@@ -515,6 +522,11 @@ function projectPreflight(state: ReviewProjectionState): Preflight | undefined {
   }
   if (state.preflightMismatchNote) {
     projected.mismatchNote = state.preflightMismatchNote;
+  }
+  if (state.preflightReviewingAs) {
+    projected.reviewingAs = state.preflightReviewingAs;
+    projected.reviewingAsIsGuess =
+      !result.counterpartyParty || result.counterpartyIsGuess;
   }
   // Only an ACTIVE catalog entry can be recommended: a coming-soon playbook
   // reaches the backend's "no active playbook" 503, and recommending one would

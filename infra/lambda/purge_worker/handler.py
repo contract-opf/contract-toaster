@@ -142,6 +142,10 @@ TERMINAL_REVIEW_STATUSES = {
 # table, IS written to this row (`reviews._create_review_row`) and was in
 # NEITHER purge list -- unlike `issue_rationale_text` above, this was a real
 # retention leak, not a phantom-name no-op.
+#
+# `counterparty_name` / `counterparty_is_guess` (issues #176 / #48) are added
+# for the same reason: the counterparty the preflight card showed, read from
+# the document and recorded on the row at submission, is Confidential.
 SUBSTANCE_FIELDS = [
     "summary",
     "original_filename",
@@ -149,6 +153,8 @@ SUBSTANCE_FIELDS = [
     "attorney_disposition_note",
     "cover_note_draft",
     "toaster_guidance",
+    "counterparty_name",
+    "counterparty_is_guess",
 ]
 
 
