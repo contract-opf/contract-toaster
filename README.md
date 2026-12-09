@@ -9,7 +9,14 @@ and footnoted rationales, reviewed against your codified negotiating position
 
 ## Status
 
-In active development. Not yet deployed. See [milestones](https://github.com/contract-opf/contract-toaster/milestones) for phase progress.
+The Docker Compose / Coolify target runs the real review pipeline today
+(extract, primary pass, adversarial critic, reconcile, redline, leakage scan);
+production runs on that target first. The AWS target is built and tested offline
+but has not been deployed end-to-end; it follows after launch. There is no
+hosted public service: you run it yourself. What ships and what is still stubbed
+is in [docs/implementation-status.md](docs/implementation-status.md) and
+[docs/REVIEW-GUIDE.md](docs/REVIEW-GUIDE.md); the roadmap is the open issues
+labelled [`post-launch`](https://github.com/contract-opf/contract-toaster/issues?q=is%3Aissue%20state%3Aopen%20label%3Apost-launch).
 
 RUNBOOK.md and ARCHITECTURE.md describe the target design, some of it ahead of
 the code — that's a deliberate "docs as spec" choice for a solo team, but it
