@@ -44,16 +44,15 @@ advice.
   a deployed stack or real Bedrock, and it is **not at spend parity**: it holds
   no DynamoDB access, so it reserves no Floor-judge top-up and persist still
   keeps the whole reservation as the charge for any review that made a model
-  call instead of settling actual cost (#240). It also has no runtime
+  call instead of settling actual cost. It also has no runtime
   active-bundle re-verification (it checks the submission's bundle hash against
   the registry file it carries and fails closed on a mismatch) and cannot see
   an admin-uploaded OPF bundle (only the checked-in registry bundle). It uses
   the **Bedrock model policy's** model ids, not the ones a bundle names, so the
   sample bundle's Sonnet critic runs as Opus 4.8 on AWS (the IAM grant covers
-  exactly the policy's models); the ids used are recorded in `analysis.json`. The owner decision of 2026-07-14 deferring AWS real-pipeline
-  acceptance still stands; its milestone ("AWS real-pipeline acceptance —
-  deferred") is what tracks the live proof, so Phase 2 completing on the Docker
-  Compose target is still not cross-deployment parity.
+  exactly the policy's models); the ids used are recorded in `analysis.json`. The AWS target follows the Docker Compose / Coolify target after launch (owner
+  decision 2026-12-02); the AWS-only issues carry the `post-launch` label, so
+  Docker Compose being production-first is not cross-deployment parity.
 - **A review completes end-to-end on both.** PENDING → RUNNING → DONE with a
   downloadable `.docx`. The reviewer UI shows the result behind the required
   pre-download trust-calibration gate (confidence band + critic-delta indicator).
@@ -95,8 +94,8 @@ advice.
   [docs/implementation-status.md](implementation-status.md) (a lint-enforced
   SHIPPED / STUBBED / PLANNED ledger). Treat any RUNBOOK/ARCHITECTURE procedure
   marked PLANNED there as a design spec, not an operating procedure.
-- **Not production-deployable yet.** See #28 (repo not yet deployable from a
-  clone). The AWS production bootstrap and go-live gates (production account
+- **Production runs on the Docker Compose / Coolify target first; the AWS path
+  is not deployable from a clone yet.** See #28 (`post-launch`). The AWS production bootstrap and go-live gates (production account
   bootstrap, readiness review, pilot parallel-run and go-live decision) are
   tracked in the private overlay repository, not here.
 
@@ -225,30 +224,33 @@ with real infra failures hidden in the FLAKY bucket.
    Floor-judge reservation and actual-cost settlement, the verdict summary on
    the reviews row (it is written to `outputs/<review_id>/analysis.json`, not
    Step Functions state), runtime active-bundle verification and admin-uploaded
-   OPF bundles (#240; the milestone "AWS real-pipeline acceptance — deferred").
+   OPF bundles (post-launch).
    (The spend model already prices OpenRouter reviews per model, from the
    rates in `model-policy/openrouter.json`, so the daily cap covers the
    Docker Compose target today.)
 
 **To make the Docker Compose target production-usable:**
-2. Run the live `docker compose up` end-to-end (see the verification note above).
+2. This is the production-first target (decision 2026-12-02). CI does not run
+   the literal `docker compose up` (see the verification note above), so a first
+   bring-up on a new host is still a sensible check.
    The retention purge cadence already runs on this target
    (`deploy/dts/README.md`, "Retention purge cadence").
 
-**To make AWS production-deployable:**
+**To make AWS production-deployable (after launch):**
 3. Close #28 (deployability) and pass the go-live gates tracked in the private
    overlay (production account bootstrap, readiness review, pilot + go-live
    decision).
 
 **Product completeness:**
 4. The reviewer result view, with per-issue provenance and the disposition
-   capture flow, ships (#23). What remains is per-review cost and every-status
-   copy polish; see the open issues.
+   capture flow, ships (#23), as do the precedent basis shown beside each
+   recommendation, the counterparty shown on the preflight card and per-review
+   cost on the owner's rows. What remains is every-status copy polish and the
+   `post-launch` backlog; see the open issues.
 5. Admin surfaces currently STUBBED/PLANNED in
    [docs/implementation-status.md](implementation-status.md) (bundle
    deactivation and rollback quarantine, audit viewer, corpus upload UI,
    cost-ledger reconcile). The playbook lifecycle UI itself ships.
 
-For phase-level tracking, see the repo
-[milestones](https://github.com/contract-opf/contract-toaster/milestones) and the
-open issues.
+For the roadmap, see the open issues labelled
+[`post-launch`](https://github.com/contract-opf/contract-toaster/issues?q=is%3Aissue%20state%3Aopen%20label%3Apost-launch).

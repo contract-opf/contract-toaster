@@ -2,16 +2,17 @@
 
 ## Read this first
 
-**State as of 2026-11-07:** `main` is green and moves by reviewed PR; the
-autonomous loop's queue drained on 2026-10-23 and nothing depends on a stashed
-fix. Work now comes from the open issues (`gh issue list`), labelled `afk` when
-ready for a coder. The playbook engine moved to OPF 0.6 (engine 2.0.0) and its
-public history was rewritten; **this repository's public history was rewritten
-too on 2026-11-07** (to remove operational identifiers), so any commit SHA from
-before that date, in an old note, issue or pin, is a dead link. `main` is
-protected: force-push and deletion are blocked and the core CI gates are
-required status checks (#110). Issue numbers in older docs are pre-migration and may point at unrelated
-issues (AGENTS.md warns). What ships and what is still stubbed:
+**State as of 2026-12-09:** `main` is protected (force-push and deletion are
+blocked, the core CI gates are required status checks, #110) and moves by
+reviewed PR. Work comes from the open issues (`gh issue list`), labelled `afk`
+when ready for a coder; items that wait until after launch carry the
+`post-launch` label. Production runs on the Docker Compose / Coolify target
+first; the AWS path follows after launch (owner decision 2026-12-02) and has
+not been deployed end-to-end. **This repository's public history was rewritten
+on 2026-11-07** (to remove operational identifiers), so any commit SHA from
+before that date, in an old note, issue or pin, is a dead link. Issue numbers in
+older docs are pre-migration and may point at unrelated issues (AGENTS.md
+warns). What ships and what is still stubbed:
 [docs/implementation-status.md](docs/implementation-status.md). A reviewer's
 orientation and roadmap: [docs/REVIEW-GUIDE.md](docs/REVIEW-GUIDE.md).
 

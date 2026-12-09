@@ -139,3 +139,6 @@ docs/assets/orbit-diner-mockup/mockup.html
 frontend/orbit-diner-*/
 frontend/orbit-diner-*.zip
 frontend/orbit-diner-handoff.md
+
+# mypy cache
+.mypy_cache/
